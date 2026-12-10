@@ -359,6 +359,37 @@ def bus_access(ch, addr, value=0, write=False):
     return ch.read_mem(DEBUG_BASE + 0x3B, 1)[0]
 
 
+# C64 keyboard matrix: KEYS[column][row], column = $DC00 bit driven low,
+# row = $DC01 bit read back.
+KEYS = (
+    ('INST/DEL', 'RETURN', 'CRSR RIGHT', 'F7', 'F1', 'F3', 'F5', 'CRSR DOWN'),
+    ('3', 'W', 'A', '4', 'Z', 'S', 'E', 'LEFT SHIFT'),
+    ('5', 'R', 'D', '6', 'C', 'F', 'T', 'X'),
+    ('7', 'Y', 'G', '8', 'B', 'H', 'U', 'V'),
+    ('9', 'I', 'J', '0', 'M', 'K', 'O', 'N'),
+    ('+', 'P', 'L', '-', '.', ':', '@', ','),
+    ('POUND', '*', ';', 'CLR/HOME', 'RIGHT SHIFT', '=', 'UP ARROW', '/'),
+    ('1', 'LEFT ARROW', 'CTRL', '2', 'SPACE', 'C=', 'Q', 'RUN/STOP'),
+)
+JOY_BITS = ('up', 'down', 'left', 'right', 'fire')
+
+
+def set_pause(ch, on):
+    """Kawari core: 0x40000011 bit 0 forces the keyboard scanner on, which
+    pauses the C64 CPU. Clearing it resumes the CPU and restores $DC00."""
+    ch.write_mem(DEBUG_BASE + 0x11, bytes([1 if on else 0]))
+
+
+def read_keys(ch):
+    """Debug window 0x30-0x37 (byte = matrix row, bit = column) and 0x38/0x39
+    (joystick 1/2, bits 0-4). All active low. The core only updates them while
+    its scanner runs: OSD menu open or CPU paused."""
+    raw = ch.read_mem(DEBUG_BASE + 0x30, 10)
+    keys = [KEYS[c][r] for r in range(8) for c in range(8) if not raw[r] >> c & 1]
+    joy = [[n for b, n in enumerate(JOY_BITS) if not raw[8 + j] >> b & 1] for j in (0, 1)]
+    return raw, keys, joy
+
+
 # --- CLI ------------------------------------------------------------------------------
 def num(s):
     return int(s, 0)
@@ -440,6 +471,11 @@ def main(argv=None):
     s = sp('trace', 'Kawari core: last real-bus accesses from the trace ring')
     s.add_argument('n', type=num, nargs='?', default=16)
     s.add_argument('--filter', type=num, help='set the address-high-byte filter first (0 = all; writes 0x40000012)')
+    sp('pause', 'Kawari core: pause the C64 CPU (video keeps running; writes 0x40000011)')
+    sp('resume', 'Kawari core: resume the C64 CPU after pause')
+    s = sp('keys', 'Kawari core: keys held on the real C64 keyboard and joysticks')
+    s.add_argument('--scan', action='store_true',
+                   help='pause the CPU briefly so the core scans now, then resume (also ends an earlier pause)')
     s = sp('busread', 'Kawari core: read a real C64 bus address (SID/CIA side)'); s.add_argument('addr', type=num)
     s = sp('buswrite', 'Kawari core: write a real C64 bus address'); s.add_argument('addr', type=num); s.add_argument('value', type=num)
 
@@ -578,6 +614,24 @@ def main(argv=None):
             if args.filter is not None:
                 ch.write_mem(DEBUG_BASE + 0x12, bytes([args.filter & 0xFF]))
             print('\n'.join(trace_entries(ch, min(args.n, 256))))
+        elif c in ('pause', 'resume'):
+            set_pause(ch, c == 'pause')
+            print('C64 CPU paused' if c == 'pause' else 'C64 CPU resumed')
+        elif c == 'keys':
+            if args.scan:
+                set_pause(ch, True)
+                time.sleep(0.15)          # a few scan rounds; a key counts after two
+            try:
+                raw, keys, joy = read_keys(ch)
+            finally:
+                if args.scan:
+                    set_pause(ch, False)
+            print('matrix rows 0-7: ' + ' '.join(f'{b:02X}' for b in raw[:8]) + '  (active low)')
+            print('keys:       ' + (', '.join(keys) or 'none'))
+            print('joystick 1: ' + (', '.join(joy[0]) or 'none'))
+            print('joystick 2: ' + (', '.join(joy[1]) or 'none'))
+            if not args.scan:
+                print('(values are from the last scan: OSD menu open or CPU paused; use --scan for a fresh one)')
         elif c == 'busread':
             print(f'${bus_access(ch, args.addr):02X}')
         elif c == 'buswrite':

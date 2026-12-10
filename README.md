@@ -48,7 +48,7 @@ python chaco/chaco.py flashrbf 13 core.rbf --yes  flash a core
 | `dumpmem`, `readmem`, `writemem` | Memory of the running core, 32 bytes per USB packet (about 15 KB/s) |
 | `info`, `dumpflash`, `readslot`, `readimage` | Flash reads |
 | `eraseslot`, `flashslot`, `flashrbf`, `flashimage` | Flash writes (see below) |
-| `debug`, `kwt`, `vram`, `trace`, `busread`, `buswrite` | Kawari cart core only: debug window at `0x40000000`, bench results, video RAM at `0x600000`, real-bus trace and access |
+| `debug`, `trace`, `busread`, `buswrite`, `pause`, `resume`, `keys`, `vram`, `kwt` | Kawari cart core only: live CPU samples and core health, real C64 bus trace and access, CPU pause, the real keyboard and joysticks, video RAM, bench results. See [docs/KAWARI-DEBUG.md](docs/KAWARI-DEBUG.md). |
 
 Addresses and lengths accept `0x` hex. `--noprogress` and `--debug` (print
 every USB packet) go before the command. Run `chaco.py <command> -h` for
