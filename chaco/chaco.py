@@ -1,0 +1,597 @@
+#!/usr/bin/env python3
+"""chaco.py - Python replacement for chacocmd (Turbo Chameleon 64 USB tool).
+
+Talks to the Chameleon's PIC over HID (VID 0x18D8, PID 0x201D) using the
+34-byte packet protocol from "Chameleon USB Developer Guide" (Beta 9h) plus
+the exact sequences of chacocmd (beta, Linux build Nov 24 2025): timeouts,
+flash erase/write order, the 0xFF-run skipping "RLE", slot layout built by
+--flashrbf, and the status/version byte meanings.
+
+Needs the 'hidapi' Python package (pip install hidapi). No driver install on
+Windows: the Chameleon is a plain HID device.
+
+Run "chaco.py -h" for the command list. Commands that only read never touch
+flash; flash commands reset the FPGA (the running core stops) and refuse to
+run while an SD card is detected, like chacocmd.
+"""
+import argparse
+import os
+import sys
+import time
+
+VID, PID = 0x18D8, 0x201D
+SLOT_SIZE = 0x100000
+FLASH_SIZE = 0x1000000
+SECTOR = 0x10000
+CONFIG_OFFSET = 0xF0000          # last 64K of each slot: TC64 configuration data
+DEBUG_BASE = 0x40000000          # Kawari cart core USB debug window
+VRAM_BASE = 0x600000             # Kawari VRAM in SDRAM (Kawari cart core)
+
+
+class ChacoError(Exception):
+    pass
+
+
+def log(msg):
+    print(msg, file=sys.stderr, flush=True)
+
+
+class Progress:
+    def __init__(self, label, total, enabled=True):
+        self.label, self.total, self.enabled = label, max(total, 1), enabled and sys.stderr.isatty()
+        self.last = -1
+
+    def __call__(self, done):
+        if not self.enabled:
+            return
+        pct = done * 1000 // self.total
+        if pct != self.last:
+            self.last = pct
+            sys.stderr.write(f'\r{self.label}: {pct // 10}.{pct % 10}% ({done} bytes).')
+            if done >= self.total:
+                sys.stderr.write('\n')
+            sys.stderr.flush()
+
+
+class Chameleon:
+    """One open HID handle to the Chameleon microcontroller."""
+
+    def __init__(self, debug=False):
+        try:
+            import hid
+        except ImportError:
+            raise ChacoError("python package 'hidapi' missing: python -m pip install hidapi")
+        self.debug = debug
+        self.dev = hid.device()
+        try:
+            self.dev.open(VID, PID)
+        except OSError as e:
+            raise ChacoError(f'no Chameleon found on USB ({e}); is it plugged in and is chacocmd/ChaCo closed?')
+        self.fpga_running = True       # chacocmd starts with fpgarunning = -1: first flash op resets
+        self._drain()
+
+    def close(self):
+        self.dev.close()
+
+    def _drain(self):
+        # drop stale input reports so replies line up with requests
+        self.dev.set_nonblocking(1)
+        while self.dev.read(64):
+            pass
+        self.dev.set_nonblocking(0)
+
+    # --- packet layer: 34 bytes = cmd, ctrl, 32 data -------------------------
+    def send(self, cmd, ctrl=0, data=b''):
+        if len(data) > 32:
+            raise ValueError('data > 32 bytes')
+        pkt = bytes([cmd & 0xFF, ctrl & 0xFF]) + bytes(data) + bytes(32 - len(data))
+        if self.debug:
+            log('> ' + pkt.hex(' '))
+        n = self.dev.write(b'\x00' + pkt)     # report ID 0 + 34 bytes
+        if n < 0:
+            raise ChacoError(f'USB write failed for command {cmd:02x}')
+
+    def recv(self, timeout_ms):
+        r = bytes(self.dev.read(64, timeout_ms))
+        if self.debug:
+            log('< ' + r.hex(' '))
+        if len(r) < 34:
+            raise ChacoError('receive timeout')
+        return r
+
+    def xfer(self, cmd, ctrl=0, data=b'', timeout_ms=2000, pre_sleep=0.0):
+        self.send(cmd, ctrl, data)
+        if pre_sleep:
+            time.sleep(pre_sleep)
+        return self.recv(timeout_ms)
+
+    # --- microcontroller commands ---------------------------------------------
+    def version(self):
+        """Returns (firmware, sd_card_detected). chacocmd: data[0]==0 means SD detected."""
+        r = self.xfer(0xF0, timeout_ms=2000, pre_sleep=0.01)
+        return r[3], r[2] == 0
+
+    def status(self):
+        """Raw status bytes (PDF: SPI register, FPGA status, bricked status) plus chacocmd's reading."""
+        self.send(0x04)                       # pointer reset, no reply (as chacocmd does)
+        r = self.xfer(0x00, timeout_ms=100)
+        d = r[2:]
+        return {'spi_register': d[0], 'fpga_status': d[1], 'bricked_status': d[2],
+                'spi_active': d[0] != 0, 'usb_capable': bool(d[1] & 1), 'core_valid': bool(d[2] & 0xF0),
+                'cfgdone': d[9], 'nstatus': d[8]}
+
+    def flash_id(self):
+        self.fpga_reset()
+        r = self.xfer(0x13, timeout_ms=2000, pre_sleep=0.01)
+        return r[2], r[3]
+
+    def fpga_reset(self, force=False):
+        if self.fpga_running or force:
+            self.send(0x07)
+            self.fpga_running = False
+            time.sleep(0.4)
+
+    def start_core(self, slot):
+        self.fpga_running = False
+        self.send(0x06, slot)
+        self.fpga_running = True
+        time.sleep(0.4)
+        r = self.recv(8000)
+        return (r[2] << 16) | (r[3] << 8) | r[4]
+
+    def set_jtag_slot(self, slot):
+        r = self.xfer(0x08, 0, bytes([slot]), timeout_ms=400)
+        if r[3] != slot:
+            raise ChacoError('set jtag slot: reply error')
+
+    def start_bootloader(self):
+        self.send(0xF1)
+
+    # --- memory of the running core --------------------------------------------
+    def read_mem(self, addr, length, progress=None):
+        out = bytearray()
+        while len(out) < length:
+            n = min(32, length - len(out))
+            r = self.xfer(0x90, 0, (addr + len(out)).to_bytes(4, 'little'), timeout_ms=4000)
+            out += r[2:2 + n]
+            if progress:
+                progress(len(out))
+        return bytes(out)
+
+    def write_mem(self, addr, data, progress=None):
+        self.xfer(0x92, 0, addr.to_bytes(4, 'little'), timeout_ms=2000)
+        done = 0
+        try:
+            while done < len(data):
+                chunk = data[done:done + 32]
+                self.xfer(0x93, len(chunk), chunk, timeout_ms=2000)
+                done += len(chunk)
+                if progress:
+                    progress(done)
+        finally:
+            self.xfer(0x9F, timeout_ms=2000)
+
+    # --- flash ------------------------------------------------------------------
+    def _set_read_ptr(self, addr):
+        self.send(0xB0, 0, addr.to_bytes(4, 'little'))
+
+    def _set_write_ptr(self, addr):
+        self.send(0xB1, 0, addr.to_bytes(4, 'little'))
+
+    def _flash_read32(self):
+        return self.xfer(0x01, timeout_ms=500)[2:34]
+
+    def read_flash(self, addr, length, progress=None):
+        self.fpga_reset()
+        self._set_read_ptr(addr)
+        out = bytearray()
+        while len(out) < length:
+            out += self._flash_read32()
+            if progress:
+                progress(min(len(out), length))
+        return bytes(out[:length])
+
+    def _erase_sectors(self, first, count, progress=None):
+        for i in range(count):
+            self.send(0x03, 0, bytes([(first + i) & 0xFF]))
+            time.sleep(0.001)
+            r = self.recv(2200)
+            if r[2] == 0xFF:
+                raise ChacoError(f'sector {first + i:#06x} erase failed (status ff)')
+            if progress:
+                progress(i + 1)
+
+    def erase_flash(self, addr, length, progress=None):
+        if addr & 0xFFFF or addr > 0xFFFF0000:
+            raise ChacoError('erase: bad address (must be 64K aligned)')
+        if length & 0xFFFF or not length:
+            raise ChacoError('erase: bad length (must be a multiple of 64K)')
+        self.fpga_reset()
+        self._set_write_ptr(addr)
+        self._erase_sectors(addr >> 16, length >> 16, progress)
+
+    def write_flash(self, data, addr, progress=None):
+        """Erase the covered 64K sectors, then program 32-byte blocks.
+        Like chacocmd, runs of more than 32 0xFF bytes are skipped (erased flash is 0xFF)."""
+        length = len(data)
+        if addr & 0xFFFF:
+            raise ChacoError('write: bad address (must be 64K aligned)')
+        if length & 0xFFFF or not length:
+            raise ChacoError('write: bad length (must be a multiple of 64K)')
+        self.fpga_reset()
+        self._set_write_ptr(addr)
+        self._erase_sectors(addr >> 16, length >> 16)
+        pos, wptr = 0, addr
+        while pos < length:
+            run, b = 0, data[pos]
+            while run < 0x200 and pos + run < length and data[pos + run] == b:
+                run += 1
+            if run > 32 and b == 0xFF:
+                skip = run & ~31
+                pos += skip
+                wptr += skip
+                self._set_write_ptr(wptr)
+            else:
+                blk = data[pos:pos + 32]
+                self.xfer(0x02, 0, blk + b'\xff' * (32 - len(blk)), timeout_ms=500)
+                pos += 32
+                wptr += 32
+            if progress:
+                progress(min(pos, length))
+
+
+# --- slot layout (Chameleon_USB.pdf section 3 and chacocmd prepareslot) -------------
+def reverse_bits(b):
+    return int(f'{b:08b}'[::-1], 2)
+
+
+REV = bytes(reverse_bits(i) for i in range(256))
+
+
+def core_name_from_path(path):
+    base = os.path.basename(path.replace('\\', '/'))
+    name = base.split('.', 1)[0].replace('_', ' ')
+    return name[:63]
+
+
+def build_slot_image(rbf, rom=b'', name=''):
+    """Same bytes chacocmd --flashrbf writes: 3-byte ROM offset, bit-reversed rbf,
+    0x60-byte coreinfo block, ROM data, rest 0xFF. Returns the used length."""
+    n = len(rbf)
+    if n + len(rom) > 0xFFFFD:
+        raise ChacoError('binary size exceeds slot size')
+    rom_off = 3 + n + 0x60
+    img = bytearray(b'\xff' * SLOT_SIZE)
+    img[0:3] = rom_off.to_bytes(3, 'big')
+    img[3:3 + n] = rbf.translate(REV)
+    nm = name.encode('ascii', 'replace')[:63]
+    info = (b'ch64' + (1).to_bytes(4, 'big') + n.to_bytes(4, 'big') + (3).to_bytes(4, 'big') +
+            len(rom).to_bytes(4, 'big') + rom_off.to_bytes(4, 'big') +
+            nm + bytes(64 - len(nm)) + (0x60).to_bytes(4, 'big') + (3 + n).to_bytes(4, 'big'))
+    assert len(info) == 0x60
+    img[3 + n:rom_off] = info
+    img[rom_off:rom_off + len(rom)] = rom
+    return bytes(img), rom_off + len(rom)
+
+
+def parse_coreinfo(blk):
+    """blk = 0x60 bytes of coreinfo."""
+    be = lambda o: int.from_bytes(blk[o:o + 4], 'big')
+    return {'magic': blk[0:4], 'version': be(4), 'core_len': be(8), 'core_off': be(12),
+            'rom_len': be(16), 'rom_off': be(20),
+            'name': blk[24:88].split(b'\0', 1)[0].decode('latin-1').rstrip(),
+            'info_len': be(88), 'info_off': be(92)}
+
+
+def read_coreinfo(ch, slot):
+    base = slot * SLOT_SIZE
+    hdr = ch.read_flash(base, 32)
+    rom_off = int.from_bytes(hdr[0:3], 'big')
+    if not 0x29 < rom_off <= 0xFFFFF:
+        return None
+    tail = ch.read_flash(base + rom_off - 8, 32)
+    info_len, info_off = int.from_bytes(tail[0:4], 'big'), int.from_bytes(tail[4:8], 'big')
+    if not (0x29 < info_off <= 0xFFFFF and 0xF < info_len <= 0xFFFFF):
+        return None
+    info = parse_coreinfo(ch.read_flash(base + info_off, 0x60))
+    if info['magic'] != b'ch64' or info['version'] not in (0, 1):
+        return None
+    if not (0x29 < info['core_len'] <= 0xFFFFF and 2 < info['core_off'] <= 0xFFFFF and info['rom_len'] <= 0xFFFFF):
+        return None
+    return info
+
+
+def hexdump(data, base):
+    lines = []
+    for i in range(0, len(data), 16):
+        row = data[i:i + 16]
+        hx = ' '.join(f'{b:02x}' for b in row[:8]) + '  ' + ' '.join(f'{b:02x}' for b in row[8:])
+        asc = ''.join(chr(b) if 32 <= b < 127 else '.' for b in row)
+        lines.append(f'{base + i:08x}: {hx:<48}  {asc}')
+    return '\n'.join(lines)
+
+
+# --- Kawari cart core helpers ------------------------------------------------------
+PC_PAIRS = (0x00, 0x08, 0x0A, 0x0C, 0x0E, 0x12, 0x14, 0x16, 0x18, 0x1A, 0x1C, 0x1E)
+
+
+def decode_debug(b):
+    w = lambda o: b[o] | (b[o + 1] << 8)
+    f, k, wa = b[0x20], b[0x25], b[0x28]
+    return [
+        ('CPU samples', ' '.join(f'${w(o):04X}' for o in PC_PAIRS)),
+        ('CPU port $01', f'${b[2]:02X}'),
+        ('cart/EXROM/GAME', f'{b[3] >> 7 & 1}/{b[3] >> 6 & 1}/{b[3] >> 5 & 1}'),
+        ('turbo', f'reg06 ${b[6]:02X} (iec_hold {b[6] >> 7 & 1}, turbo_en {b[6] >> 6 & 1}, sel {b[6] & 3}), '
+                  f'usb override {b[0x10] & 3}, frames {w(4)}'),
+        ('real bus', f'aligned {f >> 7 & 1} run {f >> 6 & 1} ext_bus {f >> 5 & 1} IRQ_n {f >> 4 & 1} '
+                     f'NMI_n {f >> 3 & 1} cpu_pause {f >> 2 & 1}; misalign {b[0x21]}, accesses {w(0x22)}'),
+        ('dot PLL locked', str(b[0x24] & 1)),
+        ('Kawari lock', f'locked {k >> 7}, relocks {k & 0x7F}'),
+        ('Kawari reg reads/writes', f'{b[0x26]} / {b[0x27]} (8-bit counters)'),
+        ('Kawari last write', f'$D0{wa & 0x3F:02X} <- ${b[0x29]:02X} (AEC {wa >> 7}, BA {wa >> 6 & 1})'),
+        ('VRAM misaligned', str(b[0x3D])),
+        ('NTSC', f'measured {b[0x2F] & 1}, OSD {b[0x2F] >> 1 & 1}'),
+    ]
+
+
+def trace_entries(ch, n):
+    idx = ch.read_mem(DEBUG_BASE + 0x3A, 1)[0]
+    ring = ch.read_mem(DEBUG_BASE + 0x400, 1024)
+    out = []
+    for i in range(n, 0, -1):
+        e = (idx - i) % 256
+        a_hi, a_lo, d, fl = ring[e * 4:e * 4 + 4]
+        kind = 'scan' if fl & 0x40 else 'usb' if fl & 0x20 else 'dma' if fl & 0x10 else 'cpu'
+        out.append(f"{kind:4} {'W' if fl & 0x80 else 'R'} ${a_hi:02X}{a_lo:02X} {d:02X}")
+    return out
+
+
+def bus_access(ch, addr, value=0, write=False):
+    ch.write_mem(DEBUG_BASE + 0x14, bytes([addr & 0xFF, addr >> 8, value & 0xFF, 1 if write else 0]))
+    for _ in range(20):
+        st = ch.read_mem(DEBUG_BASE + 0x3C, 1)[0]
+        if (st >> 1 & 1) == (st & 1):
+            break
+        time.sleep(0.01)
+    else:
+        raise ChacoError('real-bus access not acknowledged')
+    return ch.read_mem(DEBUG_BASE + 0x3B, 1)[0]
+
+
+# --- CLI ------------------------------------------------------------------------------
+def num(s):
+    return int(s, 0)
+
+
+def need_no_sd(ch, args):
+    fw, sd = ch.version()
+    if sd:
+        raise ChacoError('please remove the sd card before flashing (the core needs it back in afterwards)')
+
+
+def guard_slot(slot, args):
+    if not 0 <= slot <= 15:
+        raise ChacoError('slot must be 0-15')
+    if slot == 0 and not args.allow_slot0:
+        raise ChacoError('slot 0 holds the Chameleon menu core; add --allow-slot0 if you really mean it')
+
+
+def confirm(args, what):
+    if not args.yes:
+        raise ChacoError(f'{what}: this changes flash. Re-run with --yes to proceed.')
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description='Turbo Chameleon 64 USB tool (chacocmd replacement).')
+    p.add_argument('--debug', action='store_true', help='print every USB packet')
+    p.add_argument('--noprogress', action='store_true', help='no progress output')
+    sub = p.add_subparsers(dest='cmd', required=True, metavar='command')
+
+    def sp(name, helptext):
+        return sub.add_parser(name, help=helptext, description=helptext)
+
+    sp('version', 'firmware version and SD card state')
+    sp('status', 'core status (raw bytes and chacocmd labels)')
+    sp('flashid', 'flash manufacturer/device ID (resets the FPGA)')
+    sp('info', 'list the 16 flash slots (resets the FPGA)')
+    s = sp('start', 'start the core in a slot'); s.add_argument('slot', type=num)
+    s = sp('jtagslot', 'set the FPGA JTAG slot'); s.add_argument('slot', type=num)
+    sp('reset', 'reset/clear the FPGA (stops the core, frees the SPI bus)')
+    sp('bootloader', 'start the microcontroller bootloader')
+
+    s = sp('dumpmem', 'hex dump of core memory'); s.add_argument('addr', type=num); s.add_argument('len', type=num)
+    s = sp('readmem', 'read core memory to a file'); s.add_argument('addr', type=num); s.add_argument('len', type=num); s.add_argument('file')
+    s = sp('writemem', 'write a file to core memory'); s.add_argument('addr', type=num); s.add_argument('file')
+
+    s = sp('dumpflash', 'hex dump of flash (resets the FPGA)'); s.add_argument('addr', type=num); s.add_argument('len', type=num)
+    s = sp('readslot', 'read a 1 MB slot image to a file'); s.add_argument('slot', type=num); s.add_argument('file')
+    s = sp('readimage', 'read the full 16 MB flash to a file'); s.add_argument('file')
+
+    for name, helptext in (('eraseslot', 'erase a whole 1 MB slot (incl. its config block)'),
+                           ('flashslot', 'flash a slot image file (from readslot)'),
+                           ('flashrbf', 'flash a core .rbf (+ optional ROM file) into a slot'),
+                           ('flashimage', 'flash a full 16 MB image (all slots)')):
+        s = sp(name, helptext)
+        if name != 'flashimage':
+            s.add_argument('slot', type=num)
+        if name in ('flashslot', 'flashimage'):
+            s.add_argument('file')
+        if name == 'flashrbf':
+            s.add_argument('rbf')
+            s.add_argument('rom', nargs='?')
+            s.add_argument('--name', help='core name (default: rbf file name, _ -> space)')
+        s.add_argument('--yes', action='store_true', help='required: confirm the flash change')
+        s.add_argument('--allow-slot0', action='store_true', help='allow writing slot 0 (menu core)')
+        s.add_argument('--no-menu-first', action='store_true',
+                       help='skip starting slot 0 before flashing (default starts it, then resets the FPGA)')
+        if name != 'eraseslot':
+            s.add_argument('--no-verify', action='store_true', help='skip read-back verification')
+            s.add_argument('--start', action='store_true', help='start the slot afterwards')
+
+    sp('debug', 'Kawari core: decode the 0x40000000 debug window')
+    s = sp('kwt', 'Kawari bench: read $C000-$C7FF and decode the results')
+    s.add_argument('--out', help='also save the 2048-byte dump here')
+    s.add_argument('--manifest', help='bench build/manifest.json for case names')
+    s.add_argument('--no-skips', action='store_true')
+    s.add_argument('--all', action='store_true')
+    s = sp('vram', 'Kawari core: read video RAM (0x600000 + vaddr)')
+    s.add_argument('vaddr', type=num); s.add_argument('len', type=num); s.add_argument('file', nargs='?')
+    s = sp('trace', 'Kawari core: last real-bus accesses from the trace ring')
+    s.add_argument('n', type=num, nargs='?', default=16)
+    s.add_argument('--filter', type=num, help='set the address-high-byte filter first (0 = all; writes 0x40000012)')
+    s = sp('busread', 'Kawari core: read a real C64 bus address (SID/CIA side)'); s.add_argument('addr', type=num)
+    s = sp('buswrite', 'Kawari core: write a real C64 bus address'); s.add_argument('addr', type=num); s.add_argument('value', type=num)
+
+    args = p.parse_args(argv)
+    prog = lambda label, total: Progress(label, total, not args.noprogress)
+
+    ch = Chameleon(debug=args.debug)
+    try:
+        c = args.cmd
+        if c == 'version':
+            fw, sd = ch.version()
+            print(f'Firmware Version: {fw:02x}\nsd card detected: {"yes" if sd else "no"}')
+        elif c == 'status':
+            st = ch.status()
+            yn = lambda v: 'yes' if v else 'no'
+            print(f"raw: SPI register {st['spi_register']:02x}, FPGA status {st['fpga_status']:02x}, "
+                  f"bricked status {st['bricked_status']:02x}")
+            print(f"core is valid:        {yn(st['core_valid'])}\ncore is USB capable:  {yn(st['usb_capable'])}\n"
+                  f"SPI currently active: {yn(st['spi_active'])}\ncfgdone: {st['cfgdone']:02x}\nnstatus: {st['nstatus']:02x}")
+        elif c == 'flashid':
+            m, i = ch.flash_id()
+            print(f'manufacturer {m:02x}, device {i:02x}')
+        elif c == 'info':
+            print('Slot Core                                     Core Data     Core Info     ROM Data')
+            print('Nr   Name                                     Offs   Len    Offs   Len    Offs   Len')
+            for slot in range(16):
+                info = read_coreinfo(ch, slot)
+                if not info:
+                    print(f'{slot:2d}:  empty.')
+                else:
+                    print(f"{slot:2d}:  {info['name']:<41} {info['core_off']:06x} {info['core_len']:06x} "
+                          f"{info['info_off']:06x} {info['info_len']:06x} {info['rom_off']:06x} {info['rom_len']:06x}")
+        elif c == 'start':
+            size = ch.start_core(args.slot)
+            print(f'Started Core in Slot {args.slot} (Size: {size})')
+        elif c == 'jtagslot':
+            ch.set_jtag_slot(args.slot)
+        elif c == 'reset':
+            ch.fpga_reset(force=True)
+        elif c == 'bootloader':
+            ch.start_bootloader()
+        elif c == 'dumpmem':
+            print(hexdump(ch.read_mem(args.addr, args.len, prog('Reading', args.len)), args.addr))
+        elif c == 'readmem':
+            data = ch.read_mem(args.addr, args.len, prog('Reading', args.len))
+            with open(args.file, 'wb') as f:
+                f.write(data)
+            log(f"got '{args.file}' ({len(data)} bytes from {args.addr:08x})")
+        elif c == 'writemem':
+            data = open(args.file, 'rb').read()
+            ch.write_mem(args.addr, data, prog('Writing', len(data)))
+            log(f"sent '{args.file}' ({len(data)} bytes to {args.addr:08x})")
+        elif c == 'dumpflash':
+            print(hexdump(ch.read_flash(args.addr, args.len, prog('Reading Flash', args.len)), args.addr))
+        elif c in ('readslot', 'readimage'):
+            addr, ln = (args.slot * SLOT_SIZE, SLOT_SIZE) if c == 'readslot' else (0, FLASH_SIZE)
+            data = ch.read_flash(addr, ln, prog('Reading Flash', ln))
+            with open(args.file, 'wb') as f:
+                f.write(data)
+            log(f"got '{args.file}' ({ln} bytes from {addr:08x})")
+        elif c in ('eraseslot', 'flashslot', 'flashrbf', 'flashimage'):
+            if c != 'flashimage':
+                guard_slot(args.slot, args)
+            elif not args.allow_slot0:
+                raise ChacoError('flashimage rewrites slot 0 (menu core) too; add --allow-slot0 if you really mean it')
+            confirm(args, c)
+            need_no_sd(ch, args)
+            if not args.no_menu_first:
+                # Flashing while a chameleon_usb core (Kawari/C64 port) ran once timed out
+                # mid-write, erased the slot and hung USB; start the menu core, then reset.
+                log('starting slot 0 (menu core) before flashing...')
+                ch.start_core(0)
+                time.sleep(1.0)
+                ch.fpga_reset(force=True)
+            if c == 'eraseslot':
+                ch.erase_flash(args.slot * SLOT_SIZE, SLOT_SIZE, prog('Erasing', 16))
+                print(f'slot {args.slot} erased')
+                return 0
+            if c == 'flashrbf':
+                rbf = open(args.rbf, 'rb').read()
+                rom = open(args.rom, 'rb').read() if args.rom else b''
+                name = args.name or core_name_from_path(args.rbf)
+                img, used = build_slot_image(rbf, rom, name)
+                if used > CONFIG_OFFSET:
+                    raise ChacoError(f'core+ROM end at {used:#x}, past the config block at {CONFIG_OFFSET:#x}; refusing')
+                log(f"core name '{name}': rbf {len(rbf)} bytes, rom {len(rom)} bytes, used {used:#x}")
+                addr = args.slot * SLOT_SIZE
+            else:
+                raw = open(args.file, 'rb').read()
+                limit = SLOT_SIZE if c == 'flashslot' else FLASH_SIZE
+                if len(raw) > limit:
+                    raise ChacoError(f'file is {len(raw)} bytes, larger than {limit}')
+                img, used = raw + b'\xff' * (limit - len(raw)), len(raw)
+                addr = args.slot * SLOT_SIZE if c == 'flashslot' else 0
+            ln = (used + 0xFFFF) & ~0xFFFF
+            log(f'erasing + writing {ln:#x} bytes at {addr:08x} (sectors {addr >> 16:#04x}-{(addr + ln >> 16) - 1:#04x})')
+            ch.write_flash(img[:ln], addr, prog('Flashing', ln))
+            if not args.no_verify:
+                back = ch.read_flash(addr, ln, prog('Verifying', ln))
+                if back != img[:ln]:
+                    bad = next(i for i in range(ln) if back[i] != img[i])
+                    raise ChacoError(f'VERIFY FAILED at {addr + bad:08x}: wrote {img[bad]:02x}, read {back[bad]:02x}')
+                log('verify ok')
+            print('Flashing complete')
+            if args.start:
+                if c == 'flashimage':
+                    raise ChacoError('--start needs a slot')
+                print(f'Started Core in Slot {args.slot} (Size: {ch.start_core(args.slot)})')
+        elif c == 'debug':
+            for k, v in decode_debug(ch.read_mem(DEBUG_BASE, 0x40)):
+                print(f'{k:<24} {v}')
+        elif c == 'kwt':
+            sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+            import json
+            import kwt_decode
+            raw = ch.read_mem(0xC000, 0x800, prog('Reading', 0x800))
+            if args.out:
+                with open(args.out, 'wb') as f:
+                    f.write(raw)
+                log(f'saved {args.out}')
+            manifest = json.load(open(args.manifest)) if args.manifest else None
+            try:
+                res = kwt_decode.decode(raw, manifest)
+            except ValueError as e:
+                raise ChacoError(str(e))
+            print(kwt_decode.report(res, args.all, args.no_skips))
+            return 0 if res['complete'] and res['failed'] == 0 else 1
+        elif c == 'vram':
+            data = ch.read_mem(VRAM_BASE + args.vaddr, args.len, prog('Reading', args.len))
+            if args.file:
+                with open(args.file, 'wb') as f:
+                    f.write(data)
+            else:
+                print(hexdump(data, args.vaddr))
+        elif c == 'trace':
+            if args.filter is not None:
+                ch.write_mem(DEBUG_BASE + 0x12, bytes([args.filter & 0xFF]))
+            print('\n'.join(trace_entries(ch, min(args.n, 256))))
+        elif c == 'busread':
+            print(f'${bus_access(ch, args.addr):02X}')
+        elif c == 'buswrite':
+            bus_access(ch, args.addr, args.value, write=True)
+        return 0
+    finally:
+        ch.close()
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main())
+    except ChacoError as e:
+        print(f'error: {e}', file=sys.stderr)
+        sys.exit(2)
+    except KeyboardInterrupt:
+        sys.exit(130)
