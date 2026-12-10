@@ -31,6 +31,10 @@ of the 2021 Windows `chacocmd` build (all slots shown empty, reads shifted by
 
 Only one program can hold the device: close ChaCo or `chacocmd` first.
 
+**While USB is connected, a core will not start from the Chameleon's slot 0
+menu.** Start it over USB with `chaco.py start <slot>`, or unplug the USB
+cable and restart the system, then select the core in the menu.
+
 ```text
 python chaco/chaco.py version                     firmware and SD card state
 python chaco/chaco.py info                        list the 16 flash slots

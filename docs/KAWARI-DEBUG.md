@@ -17,8 +17,9 @@ includes the Chameleon USB bridge.
   The cartridge stays in the C64's expansion port: this core needs a real C64.
 - The Chameleon is a USB HID device (VID `18D8`, PID `201D`); no driver is
   needed. Close ChaCo or `chacocmd` first; only one program can hold it.
-- With USB connected the Chameleon menu cannot start a core, so start it over
-  USB: `chaco.py start <slot>`.
+- While USB is connected, a core cannot be started from the Chameleon's slot 0
+  menu. Either start it over USB with `chaco.py start <slot>`, or unplug the
+  USB cable and restart the system, then pick the core from the menu.
 
 ## Address map
 
