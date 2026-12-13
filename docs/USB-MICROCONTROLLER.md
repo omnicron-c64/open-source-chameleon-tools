@@ -178,8 +178,10 @@ The new ports have defaults, so existing top levels build unchanged. Bytes are
 only sent while no PC request is in progress, so they never mix into a memory
 read reply.
 
-The test core used for the measurements adds a counter generator in the top
-level. It sends an incrementing byte every `rate × 1024` clocks of the 100 MHz
+The test core used for the measurements is the CP/M core on branch
+[`usb-9e-test`](https://github.com/omnicron-c64/cpm-chameleon64/tree/usb-9e-test)
+of cpm-chameleon64 (a test build, not a release; see `docs/USB-9E-TEST.md`
+there). It adds a counter generator in the top level. It sends an incrementing byte every `rate × 1024` clocks of the 100 MHz
 clock, with `rate` written by the PC through a memory write to `0x7F000000`
 (0 = off). The top level answers that address itself and passes every other
 address to the core as before:
@@ -295,7 +297,9 @@ JTAG with a USB-Blaster loads a `.sof` in seconds without writing flash;
 2. Probe: `python chaco/probe_usbchip.py [first] [last] [log.jsonl]`. It skips
    the documented commands and stops at the first change.
 3. The `9E` channel test needs a core with the patch from section 7 and the
-   generator at `0x7F000000`. Then run `python chaco/usb_tx_test.py`.
+   generator at `0x7F000000`: build the CP/M core from branch
+   [`usb-9e-test`](https://github.com/omnicron-c64/cpm-chameleon64/tree/usb-9e-test)
+   and flash it to a spare slot. Then run `python chaco/usb_tx_test.py`.
 4. Restore a slot from the backup if needed:
    `python chaco/chaco.py flashimage ...` or cut the slot out of the image and
    use `flashslot <slot> slot.bin --yes`.
