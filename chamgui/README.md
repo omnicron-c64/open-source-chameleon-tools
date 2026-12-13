@@ -62,6 +62,9 @@ cart core and the OEM core)
   CPU?" disassembles around the sampled CPU addresses and marks them.
 - CPU: the 12 address-bus samples from the debug window at `0x40000000`, the
   value of `$01`, and the most frequent addresses.
+- Profiler: reads the CPU samples as fast as USB allows (about 500 reads, 6000
+  samples per second) for a few seconds and lists the busiest addresses and
+  256-byte pages; double-click an address to disassemble it.
 - Quick reads wait in a queue; only long jobs (flash, backups) refuse to start
   while something else runs.
 
@@ -73,6 +76,23 @@ differences:
 - Restarting it brings the menu back, so ChamGUI does not restart it before
   running a program; it checks for READY instead. It has no CPU samples and no
   ROM copy, so Memory and Disassembly show RAM only.
+
+**Kawari** (the Kawari cart core, with the Chameleon in a real C64)
+- Status: the decoded debug window (CPU samples, `$01`, cartridge lines,
+  turbo, real-bus flags and counters, dot-clock PLL, Kawari lock and relocks,
+  Kawari register read/write counters and the last register write, NTSC).
+- Pause and resume the C64 CPU; read the real keyboard matrix and joysticks.
+- Bus: the real-bus trace ring with an address filter, and single reads or
+  writes on the real C64 bus.
+- Video RAM: hex view of Kawari's 64 KB VRAM, save to file.
+- Validation bench: reads and decodes the Kawari 1.20 bench result buffer
+  (`$C000-$C7FF`); with the bench's `manifest.json` it shows case names.
+
+**Console**
+- Shows (as text or hex) and optionally saves the bytes a core sends to the PC
+  on its own through the USB chip's undocumented command `9Eh`. Needs a core
+  built with [`hdl/chameleon_usb-tx.patch`](../hdl/chameleon_usb-tx.patch);
+  see [docs/USB-MICROCONTROLLER.md](../docs/USB-MICROCONTROLLER.md).
 
 **Backups**
 - Backs up one slot (about 1 minute) or the whole 16 MB flash (about 17
@@ -133,7 +153,9 @@ another folder):
 | `store.py` | backups, index, history and settings |
 | `library.py` | build library, fingerprints, slot state |
 | `c64.py` | disk images, PRG loading and start, ROM view, CPU samples, 6502 disassembler |
-| `c64tab.py` | the C64 tab and the disk directory window |
+| `c64tab.py` | the C64 tab (with the profiler) and the disk directory window |
+| `kawaritab.py` | the Kawari tab |
+| `consoletab.py` | the Console tab |
 | `app.py` | the window |
 
 ## Tested
@@ -145,11 +167,13 @@ library from a full backup (16 cores), identifying all 16 slots, full check of
 a slot, flashing a revision from the library; on the C64 port core a BASIC
 program (RUN), machine code (SYS without reset) and a PRG picked from a `.d81`,
 screen, memory with ROMs, disassembly and CPU samples; on the Kawari core and
-the OEM core (Beta 9r, after leaving its menu) a BASIC program.
+the OEM core (Beta 9r, after leaving its menu) a BASIC program; on the Kawari
+core the status, pause/resume, keyboard, bus trace and read, VRAM, bench
+result check, and the profiler; the console on the `9Eh` test core (3986 bytes
+in 2 seconds, no gaps).
 
 ## Planned
 
-1. Kawari panel, CPU profiler, console window using `chaco.py listen`.
-2. Breakpoints and a remote monitor over the `9Eh` channel.
-3. CRT images: needs a small USB load entry point in each core (C64 port,
+1. Breakpoints and a remote monitor over the `9Eh` channel.
+2. CRT images: needs a small USB load entry point in each core (C64 port,
    C128), because the core has to be told the cartridge type and bank layout.

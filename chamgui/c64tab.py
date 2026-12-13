@@ -48,6 +48,8 @@ class C64Tab:
         self._build_memory(sub)
         self._build_disasm(sub)
         self._build_cpu(sub)
+        self._build_profiler(sub)
+        self.sub = sub
         hint = ('Running a program writes it into C64 RAM, sets the BASIC pointers and types RUN '
                 '(or SYS) into the keyboard buffer, like LOAD"*",8,1 followed by RUN.')
         if app.dnd:
@@ -159,6 +161,85 @@ class C64Tab:
         ttk.Label(f, text='The C64 port and Kawari cores take 12 samples of the CPU address bus; where they '
                          'cluster is where the program spends its time. The OEM core has no samples.',
                   foreground='#666', wraplength=1000, justify='left').pack(anchor='w', pady=(4, 0))
+
+    def _build_profiler(self, nb):
+        f = ttk.Frame(nb, padding=6)
+        nb.add(f, text='Profiler')
+        bar = ttk.Frame(f)
+        bar.pack(fill='x', pady=(0, 4))
+        ttk.Label(bar, text='Sample for').pack(side='left')
+        self.prof_secs = tk.StringVar(value='5')
+        ttk.Entry(bar, textvariable=self.prof_secs, width=4).pack(side='left', padx=2)
+        ttk.Label(bar, text='seconds').pack(side='left')
+        ttk.Button(bar, text='Start', command=self.profile).pack(side='left', padx=8)
+        ttk.Label(bar, text='Double-click an address to disassemble it.', foreground='#666').pack(side='left', padx=8)
+        cols = ('addr', 'pct', 'count', 'where')
+        pan = ttk.Frame(f)
+        pan.pack(fill='both', expand=True)
+        self.prof_tv = ttk.Treeview(pan, columns=cols, show='headings', height=16)
+        for c, t, w in (('addr', 'Address', 80), ('pct', '%', 60), ('count', 'Samples', 70),
+                        ('where', 'Area', 160)):
+            self.prof_tv.heading(c, text=t)
+            self.prof_tv.column(c, width=w, anchor='w')
+        self.prof_tv.pack(side='left', fill='both', expand=True)
+        self.prof_tv.bind('<Double-1>', self._prof_open)
+        self.prof_pages = tk.Text(pan, width=44, height=16, font=('Consolas', 10), state='disabled')
+        self.prof_pages.pack(side='left', fill='both', padx=(8, 0))
+        self.prof_info = tk.StringVar(value='')
+        ttk.Label(f, textvariable=self.prof_info, foreground='#444').pack(anchor='w', pady=(4, 0))
+        ttk.Label(f, text='Reads the 12 CPU address samples of the C64 port and Kawari cores as fast as USB '
+                         'allows and counts where the CPU was. The samples include data and stack accesses, '
+                         'not only instruction fetches. USB reads share the core\'s memory slot, so do not '
+                         'profile timing-critical code on the Kawari core.',
+                  foreground='#666', wraplength=1000, justify='left').pack(anchor='w', pady=(2, 0))
+
+    def profile(self):
+        try:
+            secs = max(0.5, min(float(self.prof_secs.get()), 120))
+        except ValueError:
+            messagebox.showerror(APP, 'Seconds must be a number.')
+            return
+
+        def job(ch, p):
+            count = collections.Counter()
+            reads, end = 0, time.time() + secs
+            start = time.time()
+            pcs, port = c64.cpu_samples(ch)
+            if pcs is None:
+                raise ChacoError('this core has no CPU samples (C64 port and Kawari cores only)')
+            while time.time() < end:
+                d = ch.read_mem(c64.DEBUG_WINDOW, 0x20)
+                count.update(d[o] | d[o + 1] << 8 for o in c64.SAMPLE_PAIRS)
+                reads += 1
+                if reads % 25 == 0:
+                    p(int((time.time() - start) * 100), int(secs * 100), 'Profiling')
+            return count, reads, time.time() - start
+
+        def done(res):
+            count, reads, took = res
+            total = sum(count.values())
+            self.prof_tv.delete(*self.prof_tv.get_children())
+            for addr, n in count.most_common(60):
+                self.prof_tv.insert('', 'end', iid=str(addr), values=(
+                    f'${addr:04X}', f'{100 * n / total:.1f}', n, region(addr)))
+            pages = collections.Counter()
+            for addr, n in count.items():
+                pages[addr >> 8] += n
+            lines = ['Busiest pages (256 bytes):', '']
+            for pg, n in pages.most_common(16):
+                pct = 100 * n / total
+                lines.append(f'${pg:02X}00-${pg:02X}FF {pct:5.1f}% ' + '#' * max(1, int(pct / 4)))
+            self._set(self.prof_pages, '\n'.join(lines))
+            self.prof_info.set(f'{total} samples from {reads} reads in {took:.1f} s '
+                               f'({reads / max(took, 0.001):.0f} reads/s), {len(count)} different addresses.')
+            self.app.history('profile', seconds=round(took, 1), samples=total)
+        self.run('Profiling the CPU', job, done=done, light=False)
+
+    def _prof_open(self, ev):
+        row = self.prof_tv.identify_row(ev.y)
+        if row:
+            self.sub.select(2)
+            self.disassemble(int(row), {int(row): 1})
 
     # ------------------------------------------------------------------- helpers ---
     def run(self, name, fn, done=None, quiet=False, light=True):

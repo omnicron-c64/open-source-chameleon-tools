@@ -12,7 +12,7 @@ import time
 import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
-from . import c64tab, device, library
+from . import c64tab, consoletab, device, kawaritab, library
 from .device import SLOT_SIZE, FLASH_SIZE, CONFIG_OFFSET, ChacoError, chaco
 from .store import Store, sha256
 
@@ -80,6 +80,8 @@ class App:
         self._build_slots()
         self._build_library()
         self.c64 = c64tab.C64Tab(self, self.nb)
+        self.kawari = kawaritab.KawariTab(self, self.nb)
+        self.console = consoletab.ConsoleTab(self, self.nb)
         self._build_backups()
         self._build_device()
         self._build_history()
