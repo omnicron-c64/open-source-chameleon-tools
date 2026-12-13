@@ -330,3 +330,40 @@ def disassemble(data, base, count=None):
 
 _ILLEGAL = {op for op in _OPS if _OPS[op][0] in ('SLO', 'RLA', 'SRE', 'RRA', 'SAX', 'LAX', 'DCP', 'ISC',
                                                   'ANC', 'ALR', 'ARR', 'AXS')} | {0xEB}
+
+
+# =================================================================== monitor ===
+# Cores built with the USB monitor (C64 port, branch "monitor") answer in the debug
+# window at $40000080-$4000009F:
+#   write $80: 1 = break at the next instruction, 2 = run, 3 = step one instruction
+#   write $81: breakpoint enable mask (bit n = breakpoint n), $84-$8B: breakpoints 0-3 (lo, hi)
+#   read  $80 bit 0 = stopped, $81 mask, $82 break counter, $84-$8B breakpoints,
+#         $8E/$8F = 'M', version, $90/$91 break PC, $92-$96 A X Y S P, $97 = $01,
+#         $98/$99 live PC
+MONITOR = DEBUG_WINDOW + 0x80
+
+
+def monitor_present(ch):
+    return ch.read_mem(MONITOR + 0x0E, 2)[0] == 0x4D
+
+
+def monitor_state(ch):
+    d = ch.read_mem(MONITOR, 0x20)
+    return {'stopped': bool(d[0] & 1), 'mask': d[1] & 15, 'count': d[2],
+            'bps': [d[4 + 2 * i] | d[5 + 2 * i] << 8 for i in range(4)],
+            'pc': d[0x10] | d[0x11] << 8, 'a': d[0x12], 'x': d[0x13], 'y': d[0x14], 's': d[0x15],
+            'p': d[0x16], 'port': d[0x17], 'version': d[0x0F]}
+
+
+def monitor_cmd(ch, what):
+    ch.write_mem(MONITOR, bytes([{'break': 1, 'run': 2, 'step': 3}[what]]))
+
+
+def monitor_set_bps(ch, mask, addrs):
+    data = b''.join(bytes([a & 0xFF, a >> 8 & 0xFF]) for a in addrs)
+    ch.write_mem(MONITOR + 4, data)
+    ch.write_mem(MONITOR + 1, bytes([mask & 15]))
+
+
+def flags(p):
+    return ''.join(c if p >> (7 - i) & 1 else '-' for i, c in enumerate('NV-BDIZC'))

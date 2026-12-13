@@ -49,6 +49,7 @@ class C64Tab:
         self._build_disasm(sub)
         self._build_cpu(sub)
         self._build_profiler(sub)
+        self._build_monitor(sub)
         self.sub = sub
         hint = ('Running a program writes it into C64 RAM, sets the BASIC pointers and types RUN '
                 '(or SYS) into the keyboard buffer, like LOAD"*",8,1 followed by RUN.')
@@ -235,6 +236,151 @@ class C64Tab:
             self.app.history('profile', seconds=round(took, 1), samples=total)
         self.run('Profiling the CPU', job, done=done, light=False)
 
+    # ------------------------------------------------------------------ monitor ---
+    def _build_monitor(self, nb):
+        f = ttk.Frame(nb, padding=6)
+        nb.add(f, text='Monitor')
+        self.mon_frame = f
+        self.mon_last = None
+        self.mon_step_over = None
+        bar = ttk.Frame(f)
+        bar.pack(fill='x', pady=(0, 4))
+        for text, cmd in (('Break', lambda: self.mon('break')), ('Step', lambda: self.mon('step')),
+                          ('Step over', self.mon_over), ('Run', lambda: self.mon('run')),
+                          ('Refresh', self.mon_refresh)):
+            ttk.Button(bar, text=text, command=cmd).pack(side='left', padx=(0, 4))
+        self.mon_status = tk.StringVar(value='Press Refresh. Needs a core built with the USB monitor.')
+        ttk.Label(bar, textvariable=self.mon_status, font=('Segoe UI', 10, 'bold')).pack(side='left', padx=10)
+        bps = ttk.Frame(f)
+        bps.pack(fill='x', pady=(0, 4))
+        ttk.Label(bps, text='Breakpoints:').pack(side='left')
+        self.bp_on, self.bp_addr = [], []
+        for i in range(4):
+            v, a = tk.BooleanVar(value=False), tk.StringVar(value='')
+            ttk.Checkbutton(bps, variable=v).pack(side='left', padx=(10, 0))
+            ttk.Entry(bps, textvariable=a, width=7).pack(side='left')
+            self.bp_on.append(v)
+            self.bp_addr.append(a)
+        ttk.Button(bps, text='Set', command=self.mon_set).pack(side='left', padx=10)
+        body = ttk.Frame(f)
+        body.pack(fill='both', expand=True)
+        self.mon_regs = tk.Text(body, width=34, height=20, font=('Consolas', 10), state='disabled')
+        self.mon_regs.pack(side='left', fill='y')
+        self.mon_dis = tk.Text(body, width=60, height=20, font=('Consolas', 10), state='disabled')
+        self.mon_dis.tag_configure('pc', background='#ffff90')
+        self.mon_dis.tag_configure('bp', foreground='#c00000')
+        self.mon_dis.pack(side='left', fill='both', expand=True, padx=(8, 0))
+        ttk.Label(f, text='A breakpoint stops the CPU when it fetches the opcode at that address; the instruction '
+                         'there has not run yet. While stopped, VIC, SID, CIAs and timers keep running, and the '
+                         'other tabs still read and write memory. Step over sets breakpoint 4 at the address after '
+                         'a JSR. Works with the C64 port core built with the monitor.',
+                  foreground='#666', wraplength=1000, justify='left').pack(anchor='w', pady=(4, 0))
+
+    def _mon_job(self, before=None):
+        def job(ch, p):
+            if not c64.monitor_present(ch):
+                raise ChacoError('this core has no USB monitor (build the C64 port with the monitor branch)')
+            if before:
+                before(ch)
+            st = c64.monitor_state(ch)
+            code, note = c64.read_as_cpu(ch, st['pc'], min(0x40, 0x10000 - st['pc']))
+            sp = 0x100 + ((st['s'] + 1) & 0xFF)
+            stack = ch.read_mem(sp, min(16, 0x200 - sp)) if st['s'] < 0xFF else b''
+            return st, code, stack
+        return job
+
+    def mon_refresh(self, quiet=False, before=None):
+        self.run('Monitor', self._mon_job(before), done=self._mon_show, quiet=quiet)
+
+    def mon(self, what):
+        def before(ch):
+            c64.monitor_cmd(ch, what)
+            if what != 'run':
+                time.sleep(0.05)
+        self.mon_refresh(before=before)
+
+    def mon_over(self):
+        def before(ch):
+            st = c64.monitor_state(ch)
+            if not st['stopped']:
+                raise ChacoError('the CPU is running; press Break first')
+            op = c64.read_as_cpu(ch, st['pc'], 1)[0][0]
+            if op != 0x20:
+                c64.monitor_cmd(ch, 'step')
+                time.sleep(0.05)
+                return
+            ret = (st['pc'] + 3) & 0xFFFF
+            bps = st['bps'][:3] + [ret]
+            self.mon_step_over = (st['mask'] & 8, st['bps'][3])
+            c64.monitor_set_bps(ch, st['mask'] | 8, bps)
+            c64.monitor_cmd(ch, 'run')
+            time.sleep(0.05)
+        self.mon_refresh(before=before)
+
+    def mon_set(self):
+        mask, addrs = 0, []
+        for i in range(4):
+            try:
+                a = parse_num(self.bp_addr[i].get(), 0) & 0xFFFF
+            except ValueError:
+                messagebox.showerror(APP, f'Breakpoint {i + 1}: not an address.')
+                return
+            addrs.append(a)
+            if self.bp_on[i].get() and self.bp_addr[i].get().strip():
+                mask |= 1 << i
+        self.mon_step_over = None
+        self.mon_refresh(before=lambda ch: c64.monitor_set_bps(ch, mask, addrs))
+        self.app.history('monitor breakpoints', mask=mask, addrs=[f'${a:04X}' for a in addrs])
+
+    def _mon_show(self, res):
+        st, code, stack = res
+        new_break = self.mon_last is not None and st['count'] != self.mon_last['count'] and st['stopped']
+        if new_break and self.mon_step_over is not None:
+            on, old = self.mon_step_over          # step over finished: put breakpoint 4 back
+            self.mon_step_over = None
+            self.run('Monitor', lambda ch, p: c64.monitor_set_bps(ch, (st['mask'] & 7) | on, st['bps'][:3] + [old]),
+                     quiet=True)
+        self.mon_last = st
+        if st['stopped']:
+            self.mon_status.set(f"Stopped at ${st['pc']:04X}  (break {st['count']})")
+            if new_break:
+                self.app.say(f"Monitor: CPU stopped at ${st['pc']:04X}.")
+        else:
+            self.mon_status.set('Running' + (' (breakpoints armed)' if st['mask'] else ''))
+        for i in range(4):
+            if st['mask'] >> i & 1 or not self.bp_addr[i].get().strip():
+                self.bp_addr[i].set(f"${st['bps'][i]:04X}" if st['mask'] >> i & 1 or st['bps'][i] else '')
+            self.bp_on[i].set(bool(st['mask'] >> i & 1))
+        regs = [f"PC  ${st['pc']:04X}" + ('' if st['stopped'] else '  (last break)'),
+                f"A   ${st['a']:02X}   X ${st['x']:02X}   Y ${st['y']:02X}",
+                f"S   ${st['s']:02X}   P ${st['p']:02X}",
+                f"    {c64.flags(st['p'])}",
+                f"$01 ${st['port']:02X}", '', 'Stack (top first):']
+        sp = (st['s'] + 1) & 0xFF
+        for i in range(0, len(stack), 4):
+            regs.append(f'  ${0x100 + sp + i:04X} ' + ' '.join(f'{b:02X}' for b in stack[i:i + 4]))
+        if not st['stopped']:
+            regs.append('')
+            regs.append('(registers are only valid while stopped)')
+        self._set(self.mon_regs, '\n'.join(regs))
+        armed = {st['bps'][i] for i in range(4) if st['mask'] >> i & 1}
+        self.mon_dis.configure(state='normal')
+        self.mon_dis.delete('1.0', 'end')
+        for ad, b, text, ok in c64.disassemble(code, st['pc'], 18):
+            tags = ('pc',) if ad == st['pc'] and st['stopped'] else ()
+            if ad in armed:
+                tags += ('bp',)
+            mark = '>' if ad == st['pc'] and st['stopped'] else ' '
+            self.mon_dis.insert('end', f"{mark}${ad:04X}  {b.hex(' ').upper():<9} {text}"
+                                       f"{'   * breakpoint' if ad in armed else ''}\n", tags)
+        self.mon_dis.configure(state='disabled')
+
+    def _mon_poll(self):
+        st = self.mon_last
+        if st and not st['stopped'] and (st['mask'] or self.mon_step_over is not None):
+            if self.app.dev.idle() and not self.app.dev.user_busy() and self.app.nb.select() == str(self.frame):
+                self.mon_refresh(quiet=True)
+
     def _prof_open(self, ev):
         row = self.prof_tv.identify_row(ev.y)
         if row:
@@ -273,6 +419,8 @@ class C64Tab:
                     self.read_screen(quiet=True)
                 elif self.cpu_auto.get():
                     self.read_cpu(quiet=True)
+                else:
+                    self._mon_poll()
         finally:
             self.root.after(1000, self._tick)
 

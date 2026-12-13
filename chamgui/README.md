@@ -65,6 +65,11 @@ cart core and the OEM core)
 - Profiler: reads the CPU samples as fast as USB allows (about 500 reads, 6000
   samples per second) for a few seconds and lists the busiest addresses and
   256-byte pages; double-click an address to disassemble it.
+- Monitor (needs a core built with the USB monitor, see below): Break, Step,
+  Step over (runs a JSR's subroutine) and Run; four breakpoints; registers and
+  flags, `$01`, the top of the stack and a disassembly from the PC. While
+  breakpoints are armed ChamGUI checks about once a second and shows when one
+  was hit.
 - Quick reads wait in a queue; only long jobs (flash, backups) refuse to start
   while something else runs.
 
@@ -122,6 +127,35 @@ reading the slot list or making a backup stops the running core. When this
 program started that core, it starts it again afterwards (setting "Restart the
 running core after reading flash"). When it did not, it asks first.
 
+## USB monitor in the core
+
+The monitor is a small addition to the C64 port core (branch `monitor` of
+[c64-chameleon64](https://github.com/omnicron-c64/c64-chameleon64)). The T65
+CPU's opcode-fetch signal and registers are compared with up to four
+breakpoint addresses. On a hit (or a break request, or the end of a single
+step) that opcode fetch still runs, so the previous instruction's results are
+in the registers, and then the CPU's clock enable is held low. The instruction
+at the break address has not executed; VIC-II, SID, CIAs and the drive keep
+running, so a stop is not invisible to timing-sensitive code. Steps can land in
+the IRQ handler when an interrupt is pending, as on a real 6510.
+
+Registers in the USB debug window (`0x40000000 +`):
+
+| Offset | Write | Read |
+| --- | --- | --- |
+| `$80` | 1 break at the next instruction, 2 run, 3 step | bit 0: stopped |
+| `$81` | breakpoint enable mask (bit n = breakpoint n) | mask |
+| `$82` | | break counter (8 bits, counts every stop) |
+| `$84-$8B` | breakpoints 0-3, low byte first | breakpoints |
+| `$8E/$8F` | | `$4D` ('M'), monitor version (1) |
+| `$90/$91` | | PC of the last stop |
+| `$92-$96` | | A, X, Y, S, P (live; valid while stopped) |
+| `$97` | | CPU port `$01` |
+| `$98/$99` | | live T65 PC |
+
+Cost on the Chameleon V1 (EP3C25): about 100 logic elements; the core uses
+23,716 of 24,624.
+
 ## How slots are identified
 
 Reading a whole core from flash takes about 30 seconds, so the slot list uses a
@@ -170,10 +204,13 @@ screen, memory with ROMs, disassembly and CPU samples; on the Kawari core and
 the OEM core (Beta 9r, after leaving its menu) a BASIC program; on the Kawari
 core the status, pause/resume, keyboard, bus trace and read, VRAM, bench
 result check, and the profiler; the console on the `9Eh` test core (3986 bytes
-in 2 seconds, no gaps).
+in 2 seconds, no gaps); the monitor on the C64 port core with the monitor
+(break at READY, single steps including into the IRQ handler, a breakpoint hit
+three times in a loop with the expected registers, step over a JSR).
 
 ## Planned
 
-1. Breakpoints and a remote monitor over the `9Eh` channel.
+1. The monitor in the Kawari core (same CPU wrapper), memory-access
+   (watch) breakpoints, and editing registers.
 2. CRT images: needs a small USB load entry point in each core (C64 port,
    C128), because the core has to be told the cartridge type and bank layout.
