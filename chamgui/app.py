@@ -12,7 +12,7 @@ import time
 import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
-from . import device
+from . import device, library
 from .device import SLOT_SIZE, FLASH_SIZE, CONFIG_OFFSET, ChacoError, chaco
 from .store import Store, sha256
 
@@ -34,12 +34,17 @@ class App:
     def __init__(self, root):
         self.root = root
         self.store = Store()
+        self.store.backup_fingerprints()
+        self.lib = library.Library(self.store.root)
         self.dev = device.Device()
+        self.slot_fps = [None] * 16       # fingerprint per slot from the last scan
+        self.slot_exact = {}              # slot -> library key confirmed by a full check
+        self.changed = set()              # slots whose content changed since the scan before
         self.slots = [None] * 16          # coreinfo per slot (None = empty/unknown)
         self.slots_read = False
         self.info = None
         root.title(APP)
-        root.geometry('980x640')
+        root.geometry('1060x660')
         root.minsize(820, 520)
         self._build()
         root.after(POLL_MS, self._pump)
@@ -72,6 +77,7 @@ class App:
         sb.pack(side='right', fill='y')
 
         self._build_slots()
+        self._build_library()
         self._build_backups()
         self._build_device()
         self._build_history()
@@ -101,14 +107,17 @@ class App:
             ('Flash .rbf...', self.flash_dialog),
             ('Back up slot', self.backup_selected),
             ('Erase slot...', self.erase_selected),
+            (None, None),
+            ('Full check...', self.full_check_selected),
         ])
-        cols = ('slot', 'name', 'core', 'rom', 'backup')
+        cols = ('slot', 'name', 'core', 'rom', 'ident', 'flashed', 'backup')
         self.slot_tv = ttk.Treeview(f, columns=cols, show='headings', height=16, selectmode='browse')
-        for c, t, w, a in (('slot', 'Slot', 50, 'center'), ('name', 'Core name', 360, 'w'),
-                           ('core', 'Core', 90, 'e'), ('rom', 'ROM data', 90, 'e'),
-                           ('backup', 'Latest backup', 200, 'w')):
+        for c, t, w, a in (('slot', 'Slot', 40, 'center'), ('name', 'Core name', 220, 'w'),
+                           ('core', 'Core', 65, 'e'), ('rom', 'ROM data', 70, 'e'),
+                           ('ident', 'Identified as', 330, 'w'), ('flashed', 'Flashed here', 115, 'w'),
+                           ('backup', 'Latest backup', 115, 'w')):
             self.slot_tv.heading(c, text=t)
-            self.slot_tv.column(c, width=w, anchor=a, stretch=(c == 'name'))
+            self.slot_tv.column(c, width=w, anchor=a, stretch=(c in ('name', 'ident')))
         self.slot_tv.pack(fill='both', expand=True)
         self.slot_tv.bind('<Double-1>', lambda e: self.start_selected())
         opts = ttk.Frame(f)
@@ -119,8 +128,8 @@ class App:
                         command=self._save_opts).pack(side='left')
         ttk.Checkbutton(opts, text='Restart the running core after reading flash', variable=self.restart_var,
                         command=self._save_opts).pack(side='left', padx=16)
-        hint = ('Reading or writing flash stops the running core. '
-                'Writing needs the SD card out. Double-click a slot to start it.')
+        hint = ('Reading or writing flash stops the running core. Writing needs the SD card out. '
+                'Double-click a slot to start it. \u2248 = matched by samples, \u2713 = confirmed by a full check.')
         if tkinterdnd2:
             hint += ' Drop an .rbf on a slot to flash it.'
             self.slot_tv.drop_target_register(tkinterdnd2.DND_FILES)
@@ -133,11 +142,41 @@ class App:
         self.store.settings['restart_after_read'] = bool(self.restart_var.get())
         self.store.save_settings()
 
+    def _identify(self, s):
+        fp = self.slot_fps[s]
+        if not self.slots_read or self.slots[s] is None or fp is None:
+            return ''
+        exact = self.slot_exact.get(s)
+        libs = self.lib.by_fingerprint(fp)
+        if libs:
+            e = next((x for x in libs if x['key'] == exact), libs[-1])
+            mark = '\u2713' if exact == e['key'] else '\u2248'
+            txt = f"{mark} {e['core']}: {e['name']}" + (f" ({e['note']})" if e.get('note') else '')
+        else:
+            hit = None
+            for b in self.store.backups():
+                for i, bfp in enumerate(b.get('fps') or []):
+                    if bfp == fp:
+                        hit = (b, i)
+                        break
+                if hit:
+                    break
+            if hit:
+                b, i = hit
+                where = f"slot {i}" if b['kind'] == 'full' else f"slot {b.get('slot')}"
+                txt = f"\u2248 in backup {b['time'][:10]} ({where}); not in library"
+            else:
+                txt = 'not in library or backups'
+        if s in self.changed:
+            txt += '  [changed since last scan]'
+        return txt
+
     def _fill_slots(self):
         latest = {}
         for e in self.store.backups():
             if e['kind'] == 'slot' and e.get('slot') is not None:
-                latest[e['slot']] = e['time'].replace('T', ' ')
+                latest[e['slot']] = e['time'].replace('T', ' ')[:16]
+        state = self.lib.slot_state()
         sel = self.selected_slot()
         self.slot_tv.delete(*self.slot_tv.get_children())
         for s in range(16):
@@ -153,9 +192,13 @@ class App:
                 name += '   [menu]'
             if s == self.dev.last_started:
                 name += '   [running]'
-            self.slot_tv.insert('', 'end', iid=str(s), values=(s, name, core, rom, latest.get(s, '')))
+            flashed = state.get(str(s), {}).get('flashed', '').replace('T', ' ')[:16]
+            self.slot_tv.insert('', 'end', iid=str(s), values=(s, name, core, rom, self._identify(s),
+                                                               flashed, latest.get(s, '')))
         if sel is not None:
             self.slot_tv.selection_set(str(sel))
+        if hasattr(self, 'lib_tv'):
+            self._fill_library()
 
     def selected_slot(self):
         sel = self.slot_tv.selection() if hasattr(self, 'slot_tv') else ()
@@ -167,6 +210,129 @@ class App:
             messagebox.showinfo(APP, 'Select a slot first.')
         return s
 
+    # --- Library tab -----------------------------------------------------------------
+    def _build_library(self):
+        f = ttk.Frame(self.nb, padding=8)
+        self.nb.add(f, text='Library')
+        self._buttons(f, [
+            ('Add .rbf files...', self.lib_add_files),
+            (None, None),
+            ('Flash to slot...', self.lib_flash),
+            ('Edit...', self.lib_edit),
+            ('Remove', self.lib_remove),
+            (None, None),
+            ('Open folder', lambda: self.open_path(self.lib.dir)),
+        ])
+        cols = ('name', 'added', 'size', 'rom', 'slots', 'note')
+        self.lib_tv = ttk.Treeview(f, columns=cols, show='tree headings', selectmode='browse')
+        self.lib_tv.heading('#0', text='Core')
+        self.lib_tv.column('#0', width=150, stretch=False)
+        for c, t, w in (('name', 'Menu name', 230), ('added', 'Added', 130), ('size', 'Size', 70),
+                        ('rom', 'ROM data', 70), ('slots', 'In slots', 80), ('note', 'Note', 280)):
+            self.lib_tv.heading(c, text=t)
+            self.lib_tv.column(c, width=w, anchor='w', stretch=(c in ('name', 'note')))
+        self.lib_tv.pack(fill='both', expand=True)
+        self.lib_tv.bind('<Double-1>', lambda e: self.lib_edit())
+        hint = ('Every core flashed from here is added automatically. Backups tab: "Add cores to library" '
+                'fills it from a backup. Slots tab: "Full check" adds a slot\'s core.')
+        if tkinterdnd2:
+            hint += ' Drop .rbf files here to add them.'
+            self.lib_tv.drop_target_register(tkinterdnd2.DND_FILES)
+            self.lib_tv.dnd_bind('<<Drop>>', lambda ev: self._lib_add_paths(self.root.tk.splitlist(ev.data)))
+        ttk.Label(f, text=hint, foreground='#555', wraplength=1000, justify='left').pack(anchor='w', pady=(4, 0))
+        self._fill_library()
+
+    def _fill_library(self):
+        sel = self.lib_tv.selection()
+        shown = set(self.lib_tv.get_children())
+        closed = {i for i in shown if not self.lib_tv.item(i, 'open')}
+        self.lib_tv.delete(*self.lib_tv.get_children())
+        groups = {}
+        for e in self.lib.entries():
+            groups.setdefault(e['core'], []).append(e)
+        for core in sorted(groups, key=str.lower):
+            gid = 'g:' + core
+            revs = sorted(groups[core], key=lambda x: x['added'], reverse=True)
+            self.lib_tv.insert('', 'end', iid=gid, text=core, open=gid not in closed,
+                               values=(f'{len(revs)} revision' + ('s' if len(revs) != 1 else ''), '', '', '', '', ''))
+            for e in revs:
+                slots = [str(s) for s in range(16) if self.slot_fps[s] == e['fp'] and self.slots[s] is not None]
+                self.lib_tv.insert(gid, 'end', iid=e['key'], text='', values=(
+                    e['name'], e['added'].replace('T', ' ')[:16], fmt_size(e['size']),
+                    fmt_size(e['rom_len']) if e.get('rom_len') else '-', ', '.join(slots), e.get('note', '')))
+        for i in sel:
+            if self.lib_tv.exists(i):
+                self.lib_tv.selection_set(i)
+
+    def _selected_rev(self):
+        sel = self.lib_tv.selection()
+        e = self.lib.get(sel[0]) if sel and not sel[0].startswith('g:') else None
+        if e is None:
+            messagebox.showinfo(APP, 'Select a revision (a row under a core) first.')
+        return e
+
+    def lib_add_files(self):
+        paths = filedialog.askopenfilenames(title='Add cores to the library',
+                                            filetypes=[('FPGA cores', '*.rbf'), ('All files', '*.*')])
+        if paths:
+            self._lib_add_paths(paths)
+
+    def _lib_add_paths(self, paths):
+        added = 0
+        for path in paths:
+            try:
+                rbf = open(path, 'rb').read()
+            except OSError as ex:
+                self.say(f'{path}: {ex}')
+                continue
+            e, new = self.lib.add(rbf, b'', chaco.core_name_from_path(path), source=os.path.abspath(path))
+            added += new
+            self.say(f"{os.path.basename(path)}: {'added as' if new else 'already in the library as'} "
+                     f"{e['core']} / {e['name']}")
+            if new:
+                self.history('library add', core=e['core'], name=e['name'], sha256=e['sha256'][:16], source=path)
+        self._fill_slots()
+
+    def lib_flash(self):
+        e = self._selected_rev()
+        if not e:
+            return
+        slot = simpledialog.askinteger(APP, f"Flash {e['core']} / {e['name']} into which slot?",
+                                       initialvalue=self.selected_slot() or 1, minvalue=0, maxvalue=15,
+                                       parent=self.root)
+        if slot is None:
+            return
+        try:
+            rbf, rom = self.lib.data(e)
+        except (OSError, ValueError) as ex:
+            messagebox.showerror(APP, str(ex))
+            return
+        self._flash_core(slot, rbf, rom, e['name'], f"library {e['core']} / {e['name']}", e)
+
+    def lib_edit(self):
+        e = self._selected_rev()
+        if not e:
+            return
+        core = simpledialog.askstring(APP, 'Core (group for revisions):', initialvalue=e['core'], parent=self.root)
+        if core is None:
+            return
+        name = simpledialog.askstring(APP, 'Menu name used when flashing:', initialvalue=e['name'], parent=self.root)
+        if name is None:
+            return
+        note = simpledialog.askstring(APP, 'Note:', initialvalue=e.get('note', ''), parent=self.root)
+        if note is None:
+            return
+        self.lib.update(e['key'], core=core.strip() or e['core'], name=name.strip()[:63] or e['name'], note=note)
+        self._fill_slots()
+
+    def lib_remove(self):
+        e = self._selected_rev()
+        if e and messagebox.askyesno(APP, f"Remove {e['core']} / {e['name']} from the library?\n\n"
+                                          'Its files are moved to library/deleted, not erased.'):
+            self.lib.remove(e['key'])
+            self.history('library remove', core=e['core'], name=e['name'], sha256=e['sha256'][:16])
+            self._fill_slots()
+
     # --- Backups tab -----------------------------------------------------------------
     def _build_backups(self):
         f = ttk.Frame(self.nb, padding=8)
@@ -176,6 +342,7 @@ class App:
             ('Import backup file...', self.import_backup),
             (None, None),
             ('Restore...', self.restore_selected),
+            ('Add cores to library', self.backup_to_library),
             ('Edit note...', self.note_selected),
             ('Delete', self.delete_selected),
             (None, None),
@@ -423,24 +590,81 @@ class App:
                 return
 
         def job(ch, p):
-            table = []
+            table, fps = [], []
             for s in range(16):
                 p(s, 16, 'Reading slot list')
                 try:
-                    table.append(chaco.read_coreinfo(ch, s))
+                    info = chaco.read_coreinfo(ch, s)
                 except ChacoError:
-                    table.append(None)
+                    info = None
+                table.append(info)
+                fps.append(library.device_fingerprint(ch, s, info) if info else None)
             restarted = self._restart_after(ch)
-            return table, restarted
+            return table, fps, restarted
 
         def done(res):
-            table, restarted = res
-            self.slots, self.slots_read = table, True
+            table, fps, restarted = res
+            self.slots, self.slots_read, self.slot_fps = table, True, fps
+            names = [t['name'] if t else '' for t in table]
+            self.changed = set(self.lib.record_scan(fps, names))
+            for s in list(self.slot_exact):
+                if s in self.changed:
+                    del self.slot_exact[s]
             self._fill_slots()
             n = sum(1 for t in table if t)
-            self.say(f'Slot list read: {n} cores.' + (f' Restarted slot {restarted}.' if restarted is not None else ''))
-            self.history('read slot list', cores=n)
+            known = sum(1 for s in range(16) if fps[s] and self.lib.by_fingerprint(fps[s]))
+            msg = f'Slot list read: {n} cores, {known} found in the library.'
+            if self.changed:
+                msg += f" Changed since the last scan: slot {', '.join(map(str, sorted(self.changed)))}."
+            if restarted is not None:
+                msg += f' Restarted slot {restarted}.'
+            self.say(msg)
+            self.history('read slot list', cores=n, in_library=known,
+                         changed=sorted(self.changed) or None)
         self.run('Reading slot list', job, done=done)
+
+    def full_check_selected(self):
+        s = self._need_slot()
+        if s is None:
+            return
+        info = self.slots[s] if self.slots_read else None
+        if info is None:
+            messagebox.showinfo(APP, 'Read the slot list first; the selected slot must hold a core.')
+            return
+        secs = (info['core_len'] + info['rom_len']) // 15000 + 1
+        if not messagebox.askyesno(APP, f"Read the whole core in slot {s} ({info['name']}) and compare it "
+                                        f'with the library?\n\nThis takes about {secs} seconds and stops '
+                                        'the running core.'):
+            return
+
+        def job(ch, p):
+            base = s * SLOT_SIZE
+            stored = device.read_range(ch, base + info['core_off'], info['core_len'], p, f'Reading slot {s} core')
+            rom = b''
+            if info['rom_len']:
+                rom = device.read_range(ch, base + info['rom_off'], info['rom_len'], p, f'Reading slot {s} ROM data')
+            self._restart_after(ch)
+            return stored.translate(chaco.REV), rom
+
+        def done(res):
+            rbf, rom = res
+            key = library.Library.key_for(rbf, rom)
+            e = self.lib.get(key)
+            if e:
+                self.slot_exact[s] = key
+                self.say(f"Slot {s}: exact match with library {e['core']} / {e['name']}.")
+                self.history('full check', slot=s, result='exact match', core=e['core'], name=e['name'])
+            else:
+                self.history('full check', slot=s, result='not in library', sha256=sha256(rbf)[:16])
+                if messagebox.askyesno(APP, f"The core in slot {s} ({info['name']}) is not in the library."
+                                            '\n\nAdd it?'):
+                    e, _ = self.lib.add(rbf, rom, info['name'], source=f'slot {s}')
+                    self.slot_exact[s] = e['key']
+                    self.say(f"Slot {s} added to the library as {e['core']} / {e['name']}.")
+                    self.history('library add', core=e['core'], name=e['name'], sha256=e['sha256'][:16],
+                                 source=f'slot {s}')
+            self._fill_slots()
+        self.run(f'Checking slot {s}', job, done=done)
 
     # --- backups -----------------------------------------------------------------
     def _backup_slot_job(self, slot, note):
@@ -483,6 +707,33 @@ class App:
             self._fill_backups()
         self.run('Backing up whole flash', job, done=done,
                  failed=lambda m: self.history('backup full', False, error=m))
+
+    def backup_to_library(self):
+        e = self._selected_backup()
+        if not e:
+            return
+        try:
+            data = self.store.backup_data(e)
+        except (OSError, ValueError) as ex:
+            messagebox.showerror(APP, str(ex))
+            return
+        added, known = [], 0
+        for i in range(len(data) // SLOT_SIZE):
+            core = library.extract_core(data, i * SLOT_SIZE)
+            if core is None:
+                continue
+            rbf, rom, name = core
+            where = f"slot {i}" if e['kind'] == 'full' else f"slot {e.get('slot')}"
+            le, new = self.lib.add(rbf, rom, name, source=f"backup {e['file']} {where}")
+            if new:
+                added.append(f"{le['core']} / {le['name']}")
+            else:
+                known += 1
+        self.history('library from backup', file=e['file'], added=len(added), already=known)
+        self.say(f"From {e['file']}: {len(added)} cores added to the library, {known} already there."
+                 + (' Added: ' + ', '.join(added) if added else ''))
+        self._fill_slots()
+        self.nb.select(1)
 
     def import_backup(self):
         path = filedialog.askopenfilename(title='Import a flash or slot image',
@@ -571,12 +822,18 @@ class App:
         if len(rbf) < 0x10000 or not path.lower().endswith('.rbf'):
             if not messagebox.askyesno(APP, f'{os.path.basename(path)} does not look like an .rbf core. Flash anyway?'):
                 return
+        known = self.lib.get(library.Library.key_for(rbf, b''))
+        self._flash_core(slot, rbf, b'', known['name'] if known else chaco.core_name_from_path(path),
+                         os.path.basename(path), known, source=os.path.abspath(path))
+
+    def _flash_core(self, slot, rbf, rom, default_name, label, lib_entry=None, source=''):
         name = simpledialog.askstring(APP, 'Core name shown in the Chameleon menu:',
-                                      initialvalue=chaco.core_name_from_path(path), parent=self.root)
+                                      initialvalue=default_name, parent=self.root)
         if name is None:
             return
+        name = name.strip()[:63] or default_name
         try:
-            img, used = chaco.build_slot_image(rbf, b'', name.strip() or chaco.core_name_from_path(path))
+            img, used = chaco.build_slot_image(rbf, rom, name)
         except ChacoError as e:
             messagebox.showerror(APP, str(e))
             return
@@ -584,23 +841,31 @@ class App:
             messagebox.showerror(APP, 'The core is too large: it would overwrite the slot\'s configuration block.')
             return
         ln = (used + 0xFFFF) & ~0xFFFF
-        if not self._confirm_write(slot, f'Flash {os.path.basename(path)} ({fmt_size(len(rbf))}) '
-                                         f'into slot {slot} as "{name}"?'):
+        extra = f' with {fmt_size(len(rom))} ROM data' if rom else ''
+        if not self._confirm_write(slot, f'Flash {label} ({fmt_size(len(rbf))}{extra}) into slot {slot} as "{name}"?'):
             return
         start_after = messagebox.askyesno(APP, f'Start slot {slot} after flashing?')
-        label = f'flash {os.path.basename(path)}'
+        if lib_entry is None:
+            lib_entry, new = self.lib.add(rbf, rom, name, source=source or label)
+            if new:
+                self.history('library add', core=lib_entry['core'], name=name, sha256=lib_entry['sha256'][:16],
+                             source=source or label)
 
         def done(backup):
             self.say(f'Slot {slot}: {name} flashed and verified.'
                      + (f" Previous content saved as {backup['file']}." if backup else ''))
-            self.history('flash rbf', slot=slot, name=name, file=path, sha256=sha256(rbf)[:16],
-                         backup=backup['file'] if backup else None)
+            self.history('flash', slot=slot, name=name, core=lib_entry['core'], source=source or label,
+                         sha256=lib_entry['sha256'][:16], backup=backup['file'] if backup else None)
+            self.lib.set_slot(slot, lib_entry['fp'], name, flashed=library.now(), key=lib_entry['key'])
+            self.slot_fps[slot] = lib_entry['fp']
+            self.slot_exact[slot] = lib_entry['key']
+            self.changed.discard(slot)
             if self.slots_read:
-                self.slots[slot] = chaco.parse_coreinfo(img[3 + len(rbf):3 + len(rbf) + 0x60])
+                self.slots[slot] = library.slot_core_info(img)
             self._fill_slots()
             self._fill_backups()
-        self.run(f'Flashing slot {slot}', self._write_job(slot, img[:ln], label, start_after), done=done,
-                 failed=lambda m: self.history('flash rbf', False, slot=slot, file=path, error=m))
+        self.run(f'Flashing slot {slot}', self._write_job(slot, img[:ln], f'flash {label}', start_after), done=done,
+                 failed=lambda m: self.history('flash', False, slot=slot, name=name, error=m))
 
     def _drop_on_slots(self, event):
         files = self.root.tk.splitlist(event.data)
@@ -622,6 +887,10 @@ class App:
         def done(backup):
             self.say(f'Slot {s} erased.' + (f" Previous content saved as {backup['file']}." if backup else ''))
             self.history('erase slot', slot=s, backup=backup['file'] if backup else None)
+            self.lib.set_slot(s, None, '', flashed=library.now())
+            self.slot_fps[s] = None
+            self.slot_exact.pop(s, None)
+            self.changed.discard(s)
             if self.slots_read:
                 self.slots[s] = None
             self._fill_slots()
@@ -683,8 +952,13 @@ class App:
             self.say(f'Slot {target} restored from {e["file"]}.')
             self.history('restore', slot=target, source=e['file'], source_slot=src, name=src_name,
                          backup=backup['file'] if backup else None)
+            fp = library.image_fingerprints(slot_data)[0]
+            self.lib.set_slot(target, fp, src_name, flashed=library.now())
+            self.slot_fps[target] = fp
+            self.slot_exact.pop(target, None)
+            self.changed.discard(target)
             if self.slots_read:
-                self.slots[target] = None if not src_name else {'name': src_name, 'core_len': 0, 'rom_len': 0}
+                self.slots[target] = library.slot_core_info(slot_data)
             self._fill_slots()
             self._fill_backups()
         self.run(f'Restoring slot {target}', self._write_job(target, bytes(slot_data), f'restore {e["file"]}'),

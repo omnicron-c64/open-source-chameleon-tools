@@ -13,7 +13,7 @@ import json
 import os
 import shutil
 
-from . import device
+from . import device, library
 
 
 def home():
@@ -98,7 +98,8 @@ class Store:
             f.write(data)
         entry = {'id': stamp + f'-{kind}{"" if slot is None else slot}', 'time': now(), 'kind': kind,
                  'slot': slot, 'file': fname, 'size': len(data), 'sha256': sha256(data),
-                 'names': device.names_from_image(data), 'note': note}
+                 'names': device.names_from_image(data), 'fps': library.image_fingerprints(data),
+                 'note': note}
         if source:
             entry['source'] = source
         items = self.backups()
@@ -118,6 +119,20 @@ class Store:
         data = open(path, 'rb').read()
         return self.add_backup(data, kind, None, note or f'imported from {os.path.basename(path)}',
                                source=os.path.abspath(path))
+
+    def backup_fingerprints(self):
+        """Fill in slot fingerprints for backups made before they were recorded."""
+        items, changed = self.backups(), False
+        for e in items:
+            if 'fps' not in e:
+                try:
+                    e['fps'] = library.image_fingerprints(self.backup_data(e))
+                except (OSError, ValueError):
+                    e['fps'] = []
+                changed = True
+        if changed:
+            self._write_index(items)
+        return items
 
     def backup_data(self, entry):
         with open(os.path.join(self.backup_dir, entry['file']), 'rb') as f:
