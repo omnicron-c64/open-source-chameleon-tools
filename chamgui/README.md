@@ -73,8 +73,10 @@ cart core and the OEM core)
   samples per second) for a few seconds and lists the busiest addresses and
   256-byte pages; double-click an address to disassemble it.
 - Monitor (needs a core built with the USB monitor, see below): Break, Step,
-  Step over (runs a JSR's subroutine) and Run; four breakpoints; registers and
-  flags, `$01`, the top of the stack and a disassembly from the PC. While
+  Step over (runs a JSR's subroutine) and Run; four breakpoints, each an exec
+  breakpoint or a read, write or access watch; why the CPU stopped (for a
+  watch: which instruction read or wrote what); registers and flags, `$01`,
+  the top of the stack and a disassembly from the PC. While
   breakpoints are armed ChamGUI checks about once a second and shows when one
   was hit.
 - Quick reads wait in a queue; only long jobs (flash, backups) refuse to start
@@ -137,7 +139,9 @@ running core after reading flash"). When it did not, it asks first.
 ## USB monitor in the core
 
 The monitor is a small addition to the C64 port core (branch `monitor` of
-[c64-chameleon64](https://github.com/omnicron-c64/c64-chameleon64)). The T65
+[c64-chameleon64](https://github.com/omnicron-c64/c64-chameleon64)) and to the
+Kawari cart core (branch `monitor` of
+[kawari-chameleon64](https://github.com/omnicron-c64/kawari-chameleon64)). The T65
 CPU's opcode-fetch signal and registers are compared with up to four
 breakpoint addresses. On a hit (or a break request, or the end of a single
 step) that opcode fetch still runs, so the previous instruction's results are
@@ -146,6 +150,15 @@ at the break address has not executed; VIC-II, SID, CIAs and the drive keep
 running, so a stop is not invisible to timing-sensitive code. Steps can land in
 the IRQ handler when an interrupt is pending, as on a real 6510.
 
+A breakpoint can instead watch data accesses (monitor version 2): read, write
+or either. The access is recorded (address, data, read or write, and the PC of
+the instruction that made it) and the CPU stops at the end of that
+instruction, as VICE does. On the Kawari core a stopped CPU also stops driving
+the real C64 bus, so a stop does not keep re-reading the real CIAs (a CIA
+interrupt register read clears its flags).
+
+Registers cannot be changed: T65 has no way to load them from outside.
+
 Registers in the USB debug window (`0x40000000 +`):
 
 | Offset | Write | Read |
@@ -153,12 +166,18 @@ Registers in the USB debug window (`0x40000000 +`):
 | `$80` | 1 break at the next instruction, 2 run, 3 step | bit 0: stopped |
 | `$81` | breakpoint enable mask (bit n = breakpoint n) | mask |
 | `$82` | | break counter (8 bits, counts every stop) |
+| `$83` | modes, 2 bits per breakpoint: 0 exec, 1 read, 2 write, 3 either (v2) | modes |
+| `$8C` | | why it stopped: 1 breakpoint, 2 break, 3 step, 4 watch (v2) |
 | `$84-$8B` | breakpoints 0-3, low byte first | breakpoints |
-| `$8E/$8F` | | `$4D` ('M'), monitor version (1) |
+| `$8E/$8F` | | `$4D` ('M'), monitor version (2) |
 | `$90/$91` | | PC of the last stop |
 | `$92-$96` | | A, X, Y, S, P (live; valid while stopped) |
 | `$97` | | CPU port `$01` |
 | `$98/$99` | | live T65 PC |
+| `$9A/$9B` | | watch: address of the access (v2) |
+| `$9C` | | watch: data read or written |
+| `$9D` | | watch: bit 0 = write |
+| `$9E/$9F` | | watch: PC of the instruction that made the access |
 
 ## USB file download in the core
 
@@ -181,8 +200,9 @@ C64 RAM reads over USB wait while a download is open. A 16 KB cartridge takes
 about a second. ChamGUI uses only the CRT index; the others are the core's
 existing PRG and REU loaders.
 
-On the Chameleon V1 (EP3C25) the C64 port with the monitor and the download
-port uses 23,726 of 24,624 logic elements.
+On the Chameleon V1 (EP3C25) the C64 port with the monitor (version 2) and
+the download port uses 23,860 of 24,624 logic elements, and the Kawari cart
+core with the monitor 24,272.
 
 ## How slots are identified
 
@@ -238,11 +258,14 @@ three times in a loop with the expected registers, step over a JSR); on the
 same core, cartridges over USB: an 8 KB cartridge and a two-bank Magic Desk
 cartridge (bank switching seen by the cartridge's own code), each sent,
 checked and running, then removed back to READY, and a break inside the
-cartridge with its code disassembled.
+cartridge with its code disassembled; monitor version 2 on both the C64 port
+and the Kawari cart core (on a real C64): write, read and access watches on a
+test loop with the right instruction, data and stop address, a write watch on
+an address that is only read not stopping, an exec breakpoint, a read watch
+on CIA 1's `$DC0D` stopping in the KERNAL IRQ handler, and a write watch set
+from the Monitor tab.
 
 ## Planned
 
-1. The monitor in the Kawari core (same CPU wrapper), memory-access
-   (watch) breakpoints, and editing registers.
-2. Cartridges over USB for the Kawari and C128 cores (the same download
+1. Cartridges over USB for the Kawari and C128 cores (the same download
    port in each), and showing the bank a banked cartridge has selected.

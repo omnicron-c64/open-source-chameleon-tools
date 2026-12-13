@@ -359,9 +359,11 @@ _ILLEGAL = {op for op in _OPS if _OPS[op][0] in ('SLO', 'RLA', 'SRE', 'RRA', 'SA
 # window at $40000080-$4000009F:
 #   write $80: 1 = break at the next instruction, 2 = run, 3 = step one instruction
 #   write $81: breakpoint enable mask (bit n = breakpoint n), $84-$8B: breakpoints 0-3 (lo, hi)
+#   write $83 (version 2): two bits per breakpoint, 0 execute, 1 read, 2 write, 3 read or write
 #   read  $80 bit 0 = stopped, $81 mask, $82 break counter, $84-$8B breakpoints,
 #         $8E/$8F = 'M', version, $90/$91 break PC, $92-$96 A X Y S P, $97 = $01,
-#         $98/$99 live PC
+#         $98/$99 live PC; version 2: $8C why it stopped (1 breakpoint, 2 break, 3 step,
+#         4 watch), $9A/$9B watched access address, $9C data, $9D bit 0 write, $9E/$9F its PC
 MONITOR = DEBUG_WINDOW + 0x80
 
 
@@ -374,16 +376,27 @@ def monitor_state(ch):
     return {'stopped': bool(d[0] & 1), 'mask': d[1] & 15, 'count': d[2],
             'bps': [d[4 + 2 * i] | d[5 + 2 * i] << 8 for i in range(4)],
             'pc': d[0x10] | d[0x11] << 8, 'a': d[0x12], 'x': d[0x13], 'y': d[0x14], 's': d[0x15],
-            'p': d[0x16], 'port': d[0x17], 'version': d[0x0F], 'live': d[0x18] | d[0x19] << 8}
+            'p': d[0x16], 'port': d[0x17], 'version': d[0x0F], 'live': d[0x18] | d[0x19] << 8,
+            'mode': d[3] if d[0x0F] >= 2 else 0, 'cause': d[0x0C] if d[0x0F] >= 2 else 0,
+            'w_addr': d[0x1A] | d[0x1B] << 8, 'w_data': d[0x1C], 'w_write': bool(d[0x1D] & 1),
+            'w_pc': d[0x1E] | d[0x1F] << 8}
+
+
+WATCH_MODES = ('exec', 'read', 'write', 'access')
+CAUSES = {1: 'breakpoint', 2: 'break', 3: 'step', 4: 'watch'}
 
 
 def monitor_cmd(ch, what):
     ch.write_mem(MONITOR, bytes([{'break': 1, 'run': 2, 'step': 3}[what]]))
 
 
-def monitor_set_bps(ch, mask, addrs):
+def monitor_set_bps(ch, mask, addrs, mode=None):
+    """mode: two bits per breakpoint (WATCH_MODES index); None leaves it as it is."""
     data = b''.join(bytes([a & 0xFF, a >> 8 & 0xFF]) for a in addrs)
+    ch.write_mem(MONITOR + 1, b'\0')
     ch.write_mem(MONITOR + 4, data)
+    if mode is not None:
+        ch.write_mem(MONITOR + 3, bytes([mode & 0xFF]))
     ch.write_mem(MONITOR + 1, bytes([mask & 15]))
 
 

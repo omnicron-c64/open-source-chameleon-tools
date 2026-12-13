@@ -256,13 +256,16 @@ class C64Tab:
         bps = ttk.Frame(f)
         bps.pack(fill='x', pady=(0, 4))
         ttk.Label(bps, text='Breakpoints:').pack(side='left')
-        self.bp_on, self.bp_addr = [], []
+        self.bp_on, self.bp_addr, self.bp_mode = [], [], []
         for i in range(4):
-            v, a = tk.BooleanVar(value=False), tk.StringVar(value='')
+            v, a, m = tk.BooleanVar(value=False), tk.StringVar(value=''), tk.StringVar(value='exec')
             ttk.Checkbutton(bps, variable=v).pack(side='left', padx=(10, 0))
             ttk.Entry(bps, textvariable=a, width=7).pack(side='left')
+            ttk.Combobox(bps, textvariable=m, values=c64.WATCH_MODES, width=6,
+                         state='readonly').pack(side='left', padx=(2, 0))
             self.bp_on.append(v)
             self.bp_addr.append(a)
+            self.bp_mode.append(m)
         ttk.Button(bps, text='Set', command=self.mon_set).pack(side='left', padx=10)
         body = ttk.Frame(f)
         body.pack(fill='both', expand=True)
@@ -272,10 +275,11 @@ class C64Tab:
         self.mon_dis.tag_configure('pc', background='#ffff90')
         self.mon_dis.tag_configure('bp', foreground='#c00000')
         self.mon_dis.pack(side='left', fill='both', expand=True, padx=(8, 0))
-        ttk.Label(f, text='A breakpoint stops the CPU when it fetches the opcode at that address; the instruction '
-                         'there has not run yet. While stopped, VIC, SID, CIAs and timers keep running, and the '
-                         'other tabs still read and write memory. Step over sets breakpoint 4 at the address after '
-                         'a JSR. Works with the C64 port core built with the monitor.',
+        ttk.Label(f, text='An exec breakpoint stops the CPU when it fetches the opcode at that address; the '
+                         'instruction there has not run yet. A read, write or access watch stops it after the '
+                         'instruction that touched the address and shows who it was. While stopped, VIC, SID, '
+                         'CIAs and timers keep running, and the other tabs still read and write memory. Step '
+                         'over uses breakpoint 4. Needs a core built with the USB monitor (watches: version 2).',
                   foreground='#666', wraplength=1000, justify='left').pack(anchor='w', pady=(4, 0))
 
     def _mon_job(self, before=None):
@@ -315,14 +319,14 @@ class C64Tab:
                 return
             ret = (st['pc'] + 3) & 0xFFFF
             bps = st['bps'][:3] + [ret]
-            self.mon_step_over = (st['mask'] & 8, st['bps'][3])
-            c64.monitor_set_bps(ch, st['mask'] | 8, bps)
+            self.mon_step_over = (st['mask'] & 8, st['bps'][3], st['mode'])
+            c64.monitor_set_bps(ch, st['mask'] | 8, bps, st['mode'] & 0x3F)
             c64.monitor_cmd(ch, 'run')
             time.sleep(0.05)
         self.mon_refresh(before=before)
 
     def mon_set(self):
-        mask, addrs = 0, []
+        mask, addrs, mode = 0, [], 0
         for i in range(4):
             try:
                 a = parse_num(self.bp_addr[i].get(), 0) & 0xFFFF
@@ -332,29 +336,42 @@ class C64Tab:
             addrs.append(a)
             if self.bp_on[i].get() and self.bp_addr[i].get().strip():
                 mask |= 1 << i
+            mode |= c64.WATCH_MODES.index(self.bp_mode[i].get()) << 2 * i
         self.mon_step_over = None
-        self.mon_refresh(before=lambda ch: c64.monitor_set_bps(ch, mask, addrs))
-        self.app.history('monitor breakpoints', mask=mask, addrs=[f'${a:04X}' for a in addrs])
+
+        def before(ch):
+            if (mode | mode >> 1) & 0x55 and c64.monitor_state(ch)['version'] < 2:
+                raise ChacoError('this core\'s monitor has execute breakpoints only (version 1); '
+                                 'read/write watches need monitor version 2')
+            c64.monitor_set_bps(ch, mask, addrs, mode)
+        self.mon_refresh(before=before)
+        self.app.history('monitor breakpoints', mask=mask, mode=mode, addrs=[f'${a:04X}' for a in addrs])
 
     def _mon_show(self, res):
         st, code, stack = res
         new_break = self.mon_last is not None and st['count'] != self.mon_last['count'] and st['stopped']
         if new_break and self.mon_step_over is not None:
-            on, old = self.mon_step_over          # step over finished: put breakpoint 4 back
+            on, old, mode = self.mon_step_over    # step over finished: put breakpoint 4 back
             self.mon_step_over = None
-            self.run('Monitor', lambda ch, p: c64.monitor_set_bps(ch, (st['mask'] & 7) | on, st['bps'][:3] + [old]),
-                     quiet=True)
+            self.run('Monitor', lambda ch, p: c64.monitor_set_bps(ch, (st['mask'] & 7) | on,
+                                                                   st['bps'][:3] + [old], mode), quiet=True)
         self.mon_last = st
         if st['stopped']:
-            self.mon_status.set(f"Stopped at ${st['pc']:04X}  (break {st['count']})")
+            why = c64.CAUSES.get(st['cause'], '')
+            if st['cause'] == 4:
+                why = (f"watch: ${st['w_pc']:04X} {'wrote' if st['w_write'] else 'read'} ${st['w_data']:02X} "
+                       f"{'to' if st['w_write'] else 'from'} ${st['w_addr']:04X}")
+            self.mon_status.set(f"Stopped at ${st['pc']:04X}  ({why + ', ' if why else ''}stop {st['count']})")
             if new_break:
-                self.app.say(f"Monitor: CPU stopped at ${st['pc']:04X}.")
+                self.app.say(f"Monitor: CPU stopped at ${st['pc']:04X}" + (f' ({why}).' if why else '.'))
         else:
             self.mon_status.set('Running' + (' (breakpoints armed)' if st['mask'] else ''))
         for i in range(4):
             if st['mask'] >> i & 1 or not self.bp_addr[i].get().strip():
                 self.bp_addr[i].set(f"${st['bps'][i]:04X}" if st['mask'] >> i & 1 or st['bps'][i] else '')
             self.bp_on[i].set(bool(st['mask'] >> i & 1))
+            if st['mask'] >> i & 1:
+                self.bp_mode[i].set(c64.WATCH_MODES[st['mode'] >> 2 * i & 3])
         regs = [f"PC  ${st['pc']:04X}" + ('' if st['stopped'] else '  (now)'),
                 f"A   ${st['a']:02X}   X ${st['x']:02X}   Y ${st['y']:02X}",
                 f"S   ${st['s']:02X}   P ${st['p']:02X}",
@@ -368,7 +385,7 @@ class C64Tab:
             regs.append('Registers are only valid')
             regs.append('while stopped.')
         self._set(self.mon_regs, '\n'.join(regs))
-        armed = {st['bps'][i] for i in range(4) if st['mask'] >> i & 1}
+        armed = {st['bps'][i] for i in range(4) if st['mask'] >> i & 1 and not st['mode'] >> 2 * i & 3}
         self.mon_dis.configure(state='normal')
         self.mon_dis.delete('1.0', 'end')
         for ad, b, text, ok in c64.disassemble(code, st['pc'], 18):
