@@ -43,8 +43,8 @@ program can use the Chameleon's USB connection at a time.
 - Fill it from a backup ("Add cores to library" on the Backups tab), from a
   slot (Full check), or from `.rbf` files.
 
-**C64** (for C64 cores that show C64 RAM over USB: the C64 port and the
-Kawari cart core)
+**C64** (for C64 cores that show C64 RAM over USB: the C64 port, the Kawari
+cart core and the OEM core)
 - Runs a `.prg`, or a PRG picked from the directory of a `.d64`, `.d71` or
   `.d81` image (open the file, or drop it on the tab). The program is written
   into RAM at its load address, the BASIC pointers are set as `LOAD` would set
@@ -65,11 +65,14 @@ Kawari cart core)
 - Quick reads wait in a queue; only long jobs (flash, backups) refuse to start
   while something else runs.
 
-The OEM Chameleon core (slot 0, "chameleon beta9r") is not supported yet:
-started over USB it stays in its start-up state, and USB reads return
-placeholder bytes instead of C64 RAM. The manual says the OEM core puts C64
-RAM at USB address 0 like the others, so it should work once it reaches its
-C64 mode.
+The OEM Chameleon core (slot 0, "chameleon beta9r") works too, with two
+differences:
+- Its C64 RAM is visible over USB only after its menu is left: exit the menu
+  to the READY prompt on the C64 first. While the menu runs, USB addresses
+  `0x000000-0x0FFFFF` return placeholder bytes (with `chacocmd` as well).
+- Restarting it brings the menu back, so ChamGUI does not restart it before
+  running a program; it checks for READY instead. It has no CPU samples and no
+  ROM copy, so Memory and Disassembly show RAM only.
 
 **Backups**
 - Backs up one slot (about 1 minute) or the whole 16 MB flash (about 17
@@ -141,8 +144,8 @@ slot (about 3 minutes), import of a full backup, device status; filling the
 library from a full backup (16 cores), identifying all 16 slots, full check of
 a slot, flashing a revision from the library; on the C64 port core a BASIC
 program (RUN), machine code (SYS without reset) and a PRG picked from a `.d81`,
-screen, memory with ROMs, disassembly and CPU samples; on the Kawari core a
-BASIC program.
+screen, memory with ROMs, disassembly and CPU samples; on the Kawari core and
+the OEM core (Beta 9r, after leaving its menu) a BASIC program.
 
 ## Planned
 

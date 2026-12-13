@@ -38,8 +38,8 @@ class C64Tab:
         self.reset_first = tk.BooleanVar(value=app.store.settings.get('c64_reset_first', True))
         ttk.Checkbutton(bar, text='Reset the C64 before running', variable=self.reset_first,
                         command=self._save).pack(side='left', padx=12)
-        self.status = tk.StringVar(value='Works with C64 cores that show C64 RAM over USB '
-                                         '(C64 port, Kawari). Press Check.')
+        self.status = tk.StringVar(value='Works with C64 cores that show C64 RAM over USB (C64 port, Kawari, '
+                                         'and the OEM core once its menu is left). Press Check.')
         ttk.Label(f, textvariable=self.status, foreground='#444').pack(anchor='w', pady=(0, 6))
 
         sub = ttk.Notebook(f)
@@ -157,7 +157,7 @@ class C64Tab:
         ttk.Checkbutton(bar, text='Sample every second', variable=self.cpu_auto).pack(side='left', padx=8)
         self.cpu = self._view(f, 70, 16)
         ttk.Label(f, text='The C64 port and Kawari cores take 12 samples of the CPU address bus; where they '
-                         'cluster is where the program spends its time. Other cores have no samples.',
+                         'cluster is where the program spends its time. The OEM core has no samples.',
                   foreground='#666', wraplength=1000, justify='left').pack(anchor='w', pady=(4, 0))
 
     # ------------------------------------------------------------------- helpers ---
@@ -173,6 +173,15 @@ class C64Tab:
         return simpledialog.askinteger(APP, 'Which slot holds the running C64 core?\n'
                                             '(ChamGUI did not start it, so it does not know.)',
                                        initialvalue=guess, minvalue=0, maxvalue=15, parent=self.root)
+
+    def _is_oem(self, slot):
+        """The OEM core (slot 0 / "chameleon ...") returns to its menu when restarted, and its
+        C64 RAM is only visible over USB after the menu is left."""
+        info = self.app.slots[slot] if slot is not None else None
+        return slot == 0 or bool(info and info['name'].lower().startswith('chameleon'))
+
+    OEM_HINT = ('The OEM core shows C64 RAM over USB only after its menu is left: exit the menu to the '
+                'READY prompt on the C64, then try again.')
 
     def _tick(self):
         """Auto refresh for the screen and CPU views (skipped while something else runs)."""
@@ -240,6 +249,9 @@ class C64Tab:
         slot = self._target_slot() if reset else None
         if reset and slot is None:
             return
+        if reset and self._is_oem(slot):
+            reset = False
+            self.app.say(f'Slot {slot} is the OEM core: not restarting it (that would bring back its menu).')
 
         def job(ch, p):
             if reset:
@@ -251,7 +263,7 @@ class C64Tab:
                                      'Is it a C64 core with USB memory access, and is the SD card in?')
             else:
                 if not c64.c64_ram_visible(ch):
-                    raise ChacoError('C64 RAM is not visible over USB: is a C64 core running?')
+                    raise ChacoError('C64 RAM is not visible over USB: is a C64 core running? ' + self.OEM_HINT)
                 if not c64.at_ready(ch):
                     raise ChacoError('The C64 is not waiting at the READY prompt. Tick "Reset the C64 '
                                      'before running", or get it to READY first.')
@@ -271,6 +283,10 @@ class C64Tab:
     def reset_c64(self):
         slot = self._target_slot()
         if slot is None:
+            return
+        if self._is_oem(slot) and not messagebox.askyesno(
+                APP, f'Slot {slot} looks like the OEM core. Restarting it brings back its menu, and C64 RAM '
+                     'stays hidden from USB until you leave the menu on the C64.\n\nRestart anyway?'):
             return
 
         def job(ch, p):
@@ -292,8 +308,8 @@ class C64Tab:
         def done(res):
             vis, pcs, port, ready = res
             if not vis:
-                self.status.set('C64 RAM is not visible over USB (no C64 core running, or the core is in its '
-                                'menu, or it has no USB memory access).')
+                self.status.set('C64 RAM is not visible over USB: no C64 core running, or it has no USB memory '
+                                'access, or (OEM core) its menu is still open: leave the menu to READY.')
             else:
                 s = 'C64 RAM visible over USB'
                 s += ', CPU samples available' if pcs else ', no CPU samples (core has no debug window)'

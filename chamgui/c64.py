@@ -140,6 +140,8 @@ def cpu_samples(ch):
     pcs = [d[o] | d[o + 1] << 8 for o in SAMPLE_PAIRS]
     if all(p == 0xFFFF for p in pcs) or all(p == 0 for p in pcs):
         return None, None
+    if d == ch.read_mem(0, 0x20) or ch.read_mem(DEBUG_WINDOW + 0x300, 12) == KERNAL_VECTORS:
+        return None, None           # the OEM core shows a copy of C64 RAM there, not a debug window
     return pcs, d[2]
 
 
