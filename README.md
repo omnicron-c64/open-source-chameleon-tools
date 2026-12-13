@@ -8,6 +8,8 @@ Linux and macOS with Python 3.8 or later.
 | Tool | What it does |
 | --- | --- |
 | [`chaco/chaco.py`](chaco/chaco.py) | USB tool for the Chameleon: a Python replacement for `chacocmd`. Read and write the running core's memory, list, read, back up and flash core slots, start cores, plus debug commands for the Kawari cart core. |
+| [`chaco/probe_usbchip.py`](chaco/probe_usbchip.py) | Sends every undocumented command byte to the Chameleon's USB chip and checks after each one that nothing changed. Found commands `23h` and `9Eh`. |
+| [`chaco/usb_tx_test.py`](chaco/usb_tx_test.py) | Measures the `9Eh` core-to-PC channel against a test core. |
 | [`chaco/kwt_decode.py`](chaco/kwt_decode.py) | Decodes the Kawari 1.20 validation bench result buffer (`$C000-$C7FF`) into a pass/fail list. `chaco.py kwt` uses it; it also works on saved dumps. |
 | [`byteboozer/byteboozer.py`](byteboozer/byteboozer.py) | Python port of the ByteBoozer cruncher by HCL / Booze Design. Packs PRGs in the original format, optionally as a self-extracting PRG. |
 | [`byteboozer/check_byteboozer.py`](byteboozer/check_byteboozer.py) | Runs the original 6502 decruncher in an emulator and checks that every packed file unpacks byte for byte. |
@@ -48,7 +50,8 @@ python chaco/chaco.py flashrbf 13 core.rbf --yes  flash a core
 | Command | What |
 | --- | --- |
 | `version`, `status`, `flashid` | Firmware and SD state; raw status bytes; flash ID |
-| `start <slot>`, `reset`, `jtagslot <slot>`, `bootloader` | Core control |
+| `start <slot>`, `reset`, `jtagslot <slot>`, `bootloader` | Core control (`bootloader` does nothing on early firmware) |
+| `listen`, `ident` | Undocumented commands: collect bytes a core sends on its own (`9Eh`), FPGA state byte (`23h`). See below. |
 | `dumpmem`, `readmem`, `writemem` | Memory of the running core, 32 bytes per USB packet (about 15 KB/s) |
 | `info`, `dumpflash`, `readslot`, `readimage` | Flash reads |
 | `eraseslot`, `flashslot`, `flashrbf`, `flashimage` | Flash writes (see below) |
@@ -76,6 +79,22 @@ start it again with `start <slot>`.
   everything back and compare (`--no-verify` skips the check).
 - Back up first: `readslot <slot> backup.bin`; restore with
   `flashslot <slot> backup.bin --yes`.
+
+### The USB chip: undocumented commands and the core-to-PC channel
+
+[docs/USB-MICROCONTROLLER.md](docs/USB-MICROCONTROLLER.md) collects what we
+found out about the Chameleon's USB microcontroller: its USB descriptors, the
+documented commands, the two undocumented ones found by probing (`23h` and
+`9Eh`), how a core can send data to the PC without being asked (with a small
+patch to `chameleon_usb.vhd` in [hdl/](hdl/chameleon_usb-tx.patch)),
+measurements (32-byte buffer, about 10 KB/s without loss), ideas for using
+it, known problems and workarounds, and what is and is not possible with the
+chip's own firmware.
+
+```text
+python chaco/chaco.py listen                 print what the running core sends
+python chaco/chaco.py listen --hex --out log.bin --seconds 10
+```
 
 Tested on a Chameleon V1 with firmware 10 on Windows 10. Flash writes were
 verified on hardware by rewriting a full slot from a backup.

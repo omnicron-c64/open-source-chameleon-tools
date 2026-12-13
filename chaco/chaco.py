@@ -145,7 +145,23 @@ class Chameleon:
             raise ChacoError('set jtag slot: reply error')
 
     def start_bootloader(self):
-        self.send(0xF1)
+        self.send(0xF1)      # does nothing on firmware 0x10/0x11 (see docs/USB-MICROCONTROLLER.md)
+
+    # --- undocumented commands (found by probing firmware 0x10) -----------------
+    def ident(self):
+        """Command 23h: echoes the control byte; data byte 0 is 02 with the FPGA
+        held in reset and FF with a core running."""
+        r = self.xfer(0x23, timeout_ms=300)
+        return r[2]
+
+    def fpga_rx(self):
+        """Command 9Eh: bytes the FPGA sent that no reply used (up to 32,
+        reading empties the buffer). Reply: 80h, count, data."""
+        self._drain()
+        r = self.xfer(0x9E, timeout_ms=300)
+        if r[0] != 0x80:
+            raise ChacoError(f'9E: unexpected reply {r[:4].hex(" ")}')
+        return r[2:2 + min(r[1], 32)]
 
     # --- memory of the running core --------------------------------------------
     def read_mem(self, addr, length, progress=None):
@@ -429,7 +445,12 @@ def main(argv=None):
     s = sp('start', 'start the core in a slot'); s.add_argument('slot', type=num)
     s = sp('jtagslot', 'set the FPGA JTAG slot'); s.add_argument('slot', type=num)
     sp('reset', 'reset/clear the FPGA (stops the core, frees the SPI bus)')
-    sp('bootloader', 'start the microcontroller bootloader')
+    sp('bootloader', 'start the microcontroller bootloader (broken on early firmware)')
+    sp('ident', 'undocumented command 23h: FPGA state byte (02 = held in reset, FF = core running)')
+    s = sp('listen', 'collect bytes a core sends on its own (undocumented command 9Eh)')
+    s.add_argument('--seconds', type=float, default=0, help='stop after this many seconds (default: until Ctrl-C)')
+    s.add_argument('--hex', action='store_true', help='print hex instead of text')
+    s.add_argument('--out', help='also append the raw bytes to this file')
 
     s = sp('dumpmem', 'hex dump of core memory'); s.add_argument('addr', type=num); s.add_argument('len', type=num)
     s = sp('readmem', 'read core memory to a file'); s.add_argument('addr', type=num); s.add_argument('len', type=num); s.add_argument('file')
@@ -517,6 +538,26 @@ def main(argv=None):
             ch.fpga_reset(force=True)
         elif c == 'bootloader':
             ch.start_bootloader()
+        elif c == 'ident':
+            print(f'23h data byte: {ch.ident():02x}')
+        elif c == 'listen':
+            out = open(args.out, 'ab') if args.out else None
+            t0, total = time.time(), 0
+            try:
+                while not args.seconds or time.time() - t0 < args.seconds:
+                    data = ch.fpga_rx()
+                    if not data:
+                        continue
+                    total += len(data)
+                    if out:
+                        out.write(data); out.flush()
+                    if args.hex:
+                        print(data.hex(' '), flush=True)
+                    else:
+                        sys.stdout.write(data.decode('latin-1')); sys.stdout.flush()
+            except KeyboardInterrupt:
+                pass
+            log(f'{total} bytes in {time.time() - t0:.1f} s')
         elif c == 'dumpmem':
             print(hexdump(ch.read_mem(args.addr, args.len, prog('Reading', args.len)), args.addr))
         elif c == 'readmem':
