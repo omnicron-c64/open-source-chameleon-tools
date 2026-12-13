@@ -51,6 +51,13 @@ cart core and the OEM core)
   them, and `RUN` (BASIC at `$0801`) or `SYS <address>` is typed into the
   keyboard buffer. By default the core is restarted first and ChamGUI waits
   for the READY prompt.
+- Cartridges (C64 port core built with the USB download port, see below):
+  Insert cartridge sends a `.crt` file (or drop it on the tab) and the C64
+  restarts with it; Remove cartridge detaches it, as the OSD item does.
+  ChamGUI checks the file first and shows its name, hardware type and size.
+  The Memory, Disassembly and Monitor views show the cartridge ROM where it is
+  mapped in (from its first banks; the bank a banked cartridge has selected
+  is not known).
 - Screen: the 40x25 text screen from RAM (screen page from `$0288`, or any
   address), upper or lower case, reverse characters; no colours (colour RAM
   is I/O). Optional refresh every second.
@@ -153,8 +160,29 @@ Registers in the USB debug window (`0x40000000 +`):
 | `$97` | | CPU port `$01` |
 | `$98/$99` | | live T65 PC |
 
-On the Chameleon V1 (EP3C25) the C64 port with the monitor uses 23,716 of
-24,624 logic elements.
+## USB file download in the core
+
+The same core branch lets USB feed a file to the core's own file loader, the
+one the OSD uses, so a `.crt` is parsed and banked exactly as when it is
+loaded from the SD card. While a download is open it replaces the OSD loader's
+signals; a CRT download holds the C64 in reset, and closing it attaches the
+cartridge and restarts the C64.
+
+| Offset | Write | Read |
+| --- | --- | --- |
+| `$A0` | open a download with this file index (2 = CRT, `$42` = PRG, `$C2` = REU) | bit 0 open, bit 1 cartridge attached |
+| `$A1` | close the download | file index |
+| `$A2` | detach the cartridge | |
+| `$A4-$A6` | | bytes received |
+| `$AE/$AF` | | `$44` ('D'), version (1) |
+| `$1000-$1FFF` | the file's bytes, in order (address ignored) | |
+
+C64 RAM reads over USB wait while a download is open. A 16 KB cartridge takes
+about a second. ChamGUI uses only the CRT index; the others are the core's
+existing PRG and REU loaders.
+
+On the Chameleon V1 (EP3C25) the C64 port with the monitor and the download
+port uses 23,726 of 24,624 logic elements.
 
 ## How slots are identified
 
@@ -206,11 +234,15 @@ core the status, pause/resume, keyboard, bus trace and read, VRAM, bench
 result check, and the profiler; the console on the `9Eh` test core (3986 bytes
 in 2 seconds, no gaps); the monitor on the C64 port core with the monitor
 (break at READY, single steps including into the IRQ handler, a breakpoint hit
-three times in a loop with the expected registers, step over a JSR).
+three times in a loop with the expected registers, step over a JSR); on the
+same core, cartridges over USB: an 8 KB cartridge and a two-bank Magic Desk
+cartridge (bank switching seen by the cartridge's own code), each sent,
+checked and running, then removed back to READY, and a break inside the
+cartridge with its code disassembled.
 
 ## Planned
 
 1. The monitor in the Kawari core (same CPU wrapper), memory-access
    (watch) breakpoints, and editing registers.
-2. CRT images: needs a small USB load entry point in each core (C64 port,
-   C128), because the core has to be told the cartridge type and bank layout.
+2. Cartridges over USB for the Kawari and C128 cores (the same download
+   port in each), and showing the bank a banked cartridge has selected.

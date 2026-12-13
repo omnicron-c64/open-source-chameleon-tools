@@ -33,6 +33,8 @@ class C64Tab:
         bar = ttk.Frame(f)
         bar.pack(fill='x', pady=(0, 6))
         ttk.Button(bar, text='Run PRG or disk image...', command=self.open_file).pack(side='left', padx=(0, 4))
+        ttk.Button(bar, text='Insert cartridge...', command=self.open_crt).pack(side='left', padx=(0, 4))
+        ttk.Button(bar, text='Remove cartridge', command=self.detach_crt).pack(side='left', padx=(0, 4))
         ttk.Button(bar, text='Reset C64', command=self.reset_c64).pack(side='left', padx=(0, 4))
         ttk.Button(bar, text='Check', command=self.check).pack(side='left', padx=(0, 4))
         self.reset_first = tk.BooleanVar(value=app.store.settings.get('c64_reset_first', True))
@@ -54,7 +56,7 @@ class C64Tab:
         hint = ('Running a program writes it into C64 RAM, sets the BASIC pointers and types RUN '
                 '(or SYS) into the keyboard buffer, like LOAD"*",8,1 followed by RUN.')
         if app.dnd:
-            hint += ' Drop a .prg, .d64, .d71 or .d81 file here to run it.'
+            hint += ' Drop a .prg, .d64, .d71, .d81 or .crt file here to run it.'
             f.drop_target_register(app.dnd.DND_FILES)
             f.dnd_bind('<<Drop>>', lambda ev: self.open_file(self.root.tk.splitlist(ev.data)[0]))
         ttk.Label(f, text=hint, foreground='#555', wraplength=1000, justify='left').pack(anchor='w', pady=(4, 0))
@@ -283,6 +285,8 @@ class C64Tab:
             if before:
                 before(ch)
             st = c64.monitor_state(ch)
+            if not st['stopped']:
+                st['pc'] = st['live']          # running: show where the CPU is now
             code, note = c64.read_as_cpu(ch, st['pc'], min(0x40, 0x10000 - st['pc']))
             sp = 0x100 + ((st['s'] + 1) & 0xFF)
             stack = ch.read_mem(sp, min(16, 0x200 - sp)) if st['s'] < 0xFF else b''
@@ -351,7 +355,7 @@ class C64Tab:
             if st['mask'] >> i & 1 or not self.bp_addr[i].get().strip():
                 self.bp_addr[i].set(f"${st['bps'][i]:04X}" if st['mask'] >> i & 1 or st['bps'][i] else '')
             self.bp_on[i].set(bool(st['mask'] >> i & 1))
-        regs = [f"PC  ${st['pc']:04X}" + ('' if st['stopped'] else '  (last break)'),
+        regs = [f"PC  ${st['pc']:04X}" + ('' if st['stopped'] else '  (now)'),
                 f"A   ${st['a']:02X}   X ${st['x']:02X}   Y ${st['y']:02X}",
                 f"S   ${st['s']:02X}   P ${st['p']:02X}",
                 f"    {c64.flags(st['p'])}",
@@ -361,7 +365,8 @@ class C64Tab:
             regs.append(f'  ${0x100 + sp + i:04X} ' + ' '.join(f'{b:02X}' for b in stack[i:i + 4]))
         if not st['stopped']:
             regs.append('')
-            regs.append('(registers are only valid while stopped)')
+            regs.append('Registers are only valid')
+            regs.append('while stopped.')
         self._set(self.mon_regs, '\n'.join(regs))
         armed = {st['bps'][i] for i in range(4) if st['mask'] >> i & 1}
         self.mon_dis.configure(state='normal')
@@ -428,7 +433,8 @@ class C64Tab:
     def open_file(self, path=None):
         if not path:
             path = filedialog.askopenfilename(
-                title='Run a C64 program', filetypes=[('C64 programs and disks', '*.prg *.d64 *.d71 *.d81'),
+                title='Run a C64 program', filetypes=[('C64 programs, disks, cartridges',
+                                                       '*.prg *.d64 *.d71 *.d81 *.crt'),
                                                       ('All files', '*.*')])
         if not path:
             return
@@ -437,7 +443,9 @@ class C64Tab:
         except OSError as e:
             messagebox.showerror(APP, str(e))
             return
-        if path.lower().endswith(DISK_EXT):
+        if path.lower().endswith('.crt'):
+            self.insert_crt(data, os.path.basename(path))
+        elif path.lower().endswith(DISK_EXT):
             try:
                 disk = c64.DiskImage(data, os.path.basename(path))
             except ValueError as e:
@@ -508,6 +516,52 @@ class C64Tab:
             self.app.history('run prg', name=label, load=f'${ld:04X}', end=f'${en:04X}', command=cmd, slot=slot)
             self.app._fill_slots()
         self.run(f'Running {label}', job, done=done, light=False)
+
+    # ---------------------------------------------------------------- cartridges ---
+    def open_crt(self):
+        path = filedialog.askopenfilename(title='Insert a cartridge',
+                                          filetypes=[('C64 cartridges', '*.crt'), ('All files', '*.*')])
+        if path:
+            self.open_file(path)
+
+    def insert_crt(self, data, label):
+        try:
+            info = c64.parse_crt(data)
+        except ValueError as e:
+            messagebox.showerror(APP, f'{label}: {e}')
+            return
+        hw = info['hw_name'] or f"type {info['hw']} (not supported by the C64 port core)"
+        if info['hw_name'] is None and not messagebox.askyesno(
+                APP, f"{label} is hardware {hw}. The core will probably not run it.\n\nSend it anyway?"):
+            return
+
+        def job(ch, p):
+            if not c64.download_present(ch):
+                raise ChacoError('this core cannot load files over USB. Cartridges need the C64 port core '
+                                 'built with the USB download port; on other cores load the .crt from the OSD.')
+            st = c64.send_file(ch, c64.FILE_CRT, data, lambda d: p(d, len(data), f'Sending {label}'))
+            if st['count'] != len(data):
+                raise ChacoError(f"the core received {st['count']} of {len(data)} bytes")
+            return st
+
+        def done(st):
+            self.app.say(f"{label}: \"{info['name']}\", {hw}, {len(info['chips'])} ROM banks "
+                         f"({info['rom'] // 1024} KB) sent; cartridge {'attached' if st['cart'] else 'NOT attached'}, "
+                         'the C64 restarted with it.')
+            self.app.history('insert cartridge', name=label, title=info['name'], hw=info['hw'],
+                             size=len(data), attached=st['cart'])
+        self.run(f'Inserting {label}', job, done=done, light=False)
+
+    def detach_crt(self):
+        def job(ch, p):
+            if not c64.download_present(ch):
+                raise ChacoError('this core cannot remove a cartridge over USB; use the OSD.')
+            c64.detach_cartridge(ch)
+            time.sleep(0.5)
+            return c64.download_state(ch)
+        self.run('Removing the cartridge', job,
+                 done=lambda st: self.app.say('Cartridge removed, the C64 restarted.' if not st['cart']
+                                              else 'The cartridge is still attached.'))
 
     def reset_c64(self):
         slot = self._target_slot()

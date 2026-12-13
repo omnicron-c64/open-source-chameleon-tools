@@ -146,6 +146,7 @@ def cpu_samples(ch):
 
 
 ROM_IMAGE = 0x0F0000       # C64 port / Kawari: BASIC at +0, KERNAL at +$2000
+CRT_MEMORY = 0x200000      # C64 port: .crt ROM banks, 8 KB each, in file order
 
 
 def read_as_cpu(ch, addr, n):
@@ -165,7 +166,28 @@ def read_as_cpu(ch, addr, n):
         if on and a < b:
             data[a - addr:b - addr] = ch.read_mem(img + a - lo, b - a)
     io = addr < 0xE000 and addr + n > 0xD000 and (port & 3) and port & 4
-    return bytes(data), f'$01=${port:02X}' + ('; I/O area shows RAM' if io else '')
+    note = f'$01=${port:02X}' + ('; I/O area shows RAM' if io else '')
+    if addr + n > 0x8000 and ch.read_mem(DOWNLOAD + 0x0E, 1)[0] == 0x44:
+        cart = ch.read_mem(DEBUG_WINDOW + 3, 1)[0]      # bit 7 attached, 6 EXROM, 5 GAME (low = active)
+        if cart & 0x80:
+            exrom, game = cart & 0x40, cart & 0x20
+            ultimax = exrom and not game
+            areas = []
+            if not exrom or ultimax:
+                areas.append((0x8000, 0xA000, CRT_MEMORY, ultimax or (hiram and loram)))
+            if not exrom and not game:
+                areas.append((0xA000, 0xC000, CRT_MEMORY + 0x2000, hiram))
+            if ultimax:
+                areas.append((0xE000, 0x10000, CRT_MEMORY + 0x2000, True))
+            hit = False
+            for lo, hi, img, on in areas:
+                a, b = max(addr, lo), min(addr + n, hi)
+                if on and a < b:
+                    data[a - addr:b - addr] = ch.read_mem(img + a - lo, b - a)
+                    hit = True
+            if hit:
+                note += '; cartridge ROM shown from its first banks (the live bank is not known)'
+    return bytes(data), note
 
 
 def at_ready(ch):
@@ -352,7 +374,7 @@ def monitor_state(ch):
     return {'stopped': bool(d[0] & 1), 'mask': d[1] & 15, 'count': d[2],
             'bps': [d[4 + 2 * i] | d[5 + 2 * i] << 8 for i in range(4)],
             'pc': d[0x10] | d[0x11] << 8, 'a': d[0x12], 'x': d[0x13], 'y': d[0x14], 's': d[0x15],
-            'p': d[0x16], 'port': d[0x17], 'version': d[0x0F]}
+            'p': d[0x16], 'port': d[0x17], 'version': d[0x0F], 'live': d[0x18] | d[0x19] << 8}
 
 
 def monitor_cmd(ch, what):
@@ -367,3 +389,79 @@ def monitor_set_bps(ch, mask, addrs):
 
 def flags(p):
     return ''.join(c if p >> (7 - i) & 1 else '-' for i, c in enumerate('NV-BDIZC'))
+
+
+# ============================================================ USB file download ===
+# Cores built with the USB download port (C64 port, branch "monitor") feed a file
+# through the same path as the OSD file loader:
+#   write $A0 = file index (2 = CRT, $42 = PRG, $C2 = REU) opens a download,
+#   writes anywhere in $1000-$1FFF are the file's bytes in order, write $A1 closes it,
+#   write $A2 detaches the cartridge. Read $A0: bit 0 open, bit 1 cartridge attached;
+#   $A4-$A6 bytes received; $AE/$AF = 'D', version.
+DOWNLOAD = DEBUG_WINDOW + 0xA0
+DOWNLOAD_DATA = DEBUG_WINDOW + 0x1000
+FILE_CRT = 0x02
+
+CRT_TYPES = {
+    0: 'Normal cartridge', 1: 'Action Replay', 3: 'Final Cartridge III', 4: 'Simons BASIC',
+    5: 'Ocean', 7: 'Fun Play / Power Play', 8: 'Super Games', 10: 'Epyx Fastload',
+    13: 'Final Cartridge I', 15: 'C64 Game System', 17: 'Dinamic', 18: 'Zaxxon / Super Zaxxon',
+    19: 'Magic Desk', 20: 'Super Snapshot 5', 21: 'Comal-80', 28: 'Mikro Assembler',
+    32: 'EasyFlash', 33: 'EasyFlash XBank', 36: 'Retro Replay', 43: 'Kingsoft Business BASIC',
+    54: 'RGCD', 57: 'RGCD (Hucky)', 79: 'Magic Desk 2'}
+
+
+def parse_crt(data):
+    """Check a .crt file and describe it: name, hardware type, EXROM/GAME and its CHIP packets."""
+    if len(data) < 0x40 or data[:16] != b'C64 CARTRIDGE   ':
+        raise ValueError('not a C64 .crt file (no "C64 CARTRIDGE" signature)')
+    hlen = int.from_bytes(data[0x10:0x14], 'big')
+    hw = int.from_bytes(data[0x16:0x18], 'big')
+    name = data[0x20:0x40].split(b'\0')[0].decode('latin-1').strip()
+    chips, pos = [], max(hlen, 0x40)
+    while pos + 16 <= len(data):
+        if data[pos:pos + 4] != b'CHIP':
+            raise ValueError(f'bad CHIP packet at offset {pos:#x}')
+        plen = int.from_bytes(data[pos + 4:pos + 8], 'big')
+        chips.append({'type': int.from_bytes(data[pos + 8:pos + 10], 'big'),
+                      'bank': int.from_bytes(data[pos + 10:pos + 12], 'big'),
+                      'load': int.from_bytes(data[pos + 12:pos + 14], 'big'),
+                      'size': int.from_bytes(data[pos + 14:pos + 16], 'big')})
+        if plen < 16:
+            raise ValueError(f'bad CHIP packet length at offset {pos:#x}')
+        pos += plen
+    if not chips:
+        raise ValueError('the .crt file has no CHIP packets')
+    if hlen != 0x40:
+        raise ValueError(f'header length {hlen:#x}; the core expects 0x40')
+    return {'name': name or '(no name)', 'hw': hw, 'hw_name': CRT_TYPES.get(hw),
+            'exrom': data[0x18], 'game': data[0x19], 'chips': chips,
+            'rom': sum(c['size'] for c in chips)}
+
+
+def download_present(ch):
+    return ch.read_mem(DOWNLOAD + 0x0E, 2)[0] == 0x44
+
+
+def download_state(ch):
+    d = ch.read_mem(DOWNLOAD, 8)
+    return {'open': bool(d[0] & 1), 'cart': bool(d[0] & 2), 'index': d[1],
+            'count': d[4] | d[5] << 8 | d[6] << 16}
+
+
+def send_file(ch, index, data, progress=None):
+    """Stream a file into the core's loader. The C64 is held in reset while a CRT
+    is open and starts the cartridge when it is closed."""
+    ch.write_mem(DOWNLOAD, bytes([index]))
+    try:
+        for i in range(0, len(data), 0x1000):
+            ch.write_mem(DOWNLOAD_DATA, data[i:i + 0x1000])
+            if progress:
+                progress(min(i + 0x1000, len(data)))
+    finally:
+        ch.write_mem(DOWNLOAD + 1, b'\0')
+    return download_state(ch)
+
+
+def detach_cartridge(ch):
+    ch.write_mem(DOWNLOAD + 2, b'\0')
