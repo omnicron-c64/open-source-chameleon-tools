@@ -153,8 +153,8 @@ Registers in the USB debug window (`0x40000000 +`):
 | `$97` | | CPU port `$01` |
 | `$98/$99` | | live T65 PC |
 
-Cost on the Chameleon V1 (EP3C25): about 100 logic elements; the core uses
-23,716 of 24,624.
+On the Chameleon V1 (EP3C25) the C64 port with the monitor uses 23,716 of
+24,624 logic elements.
 
 ## How slots are identified
 
