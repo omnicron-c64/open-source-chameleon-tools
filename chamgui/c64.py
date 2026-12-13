@@ -1,0 +1,330 @@
+"""C64 helpers: disk images, loading and starting PRGs over USB, a 6502
+disassembler and screen-code conversion.
+
+Works with any core that puts C64 RAM at USB address 0x000000 (the C64 port
+and the Kawari cart core; the manual says the same for the OEM core). Nothing
+here needs the C64's I/O area: only RAM is read and written, and programs are
+started by typing RUN or SYS into the KERNAL keyboard buffer.
+"""
+import time
+
+DEBUG_WINDOW = 0x40000000
+SAMPLE_PAIRS = (0x00, 0x08, 0x0A, 0x0C, 0x0E, 0x12, 0x14, 0x16, 0x18, 0x1A, 0x1C, 0x1E)
+KERNAL_VECTORS = bytes.fromhex('8be383a47ca51aa7e4a786ae')   # $0300-$030B after a normal start
+READY_LOOP = range(0xE5CD, 0xE5D7)                               # KERNAL waits for a key here
+
+# =================================================================== disk images ===
+D64_SECTORS = [21] * 17 + [19] * 7 + [18] * 6 + [17] * 10       # tracks 1-40
+FILE_TYPES = {0: 'DEL', 1: 'SEQ', 2: 'PRG', 3: 'USR', 4: 'REL', 5: 'CBM', 6: 'DIR'}
+
+
+class DiskImage:
+    """Read-only access to .d64 (35/40 tracks), .d71 and .d81 images."""
+
+    def __init__(self, data, name=''):
+        self.data, self.name = data, name
+        n = len(data)
+        if n in (174848, 175531, 196608, 197376):
+            self.kind, self.tracks = 'd64', 35 if n < 190000 else 40
+            self.dir_ts = (18, 1)
+        elif n in (349696, 351062):
+            self.kind, self.tracks = 'd71', 70
+            self.dir_ts = (18, 1)
+        elif n in (819200, 822400):
+            self.kind, self.tracks = 'd81', 80
+            self.dir_ts = (40, 3)
+        else:
+            raise ValueError(f'{name or "image"}: {n} bytes is not a .d64, .d71 or .d81 size')
+
+    def offset(self, track, sector):
+        if self.kind == 'd81':
+            if not (1 <= track <= 80 and sector < 40):
+                raise ValueError(f'bad track/sector {track}/{sector}')
+            return ((track - 1) * 40 + sector) * 256
+        side, t = (0, track) if track <= 35 or self.kind == 'd64' else (1, track - 35)
+        if not (1 <= t <= (self.tracks if self.kind == 'd64' else 35)) or sector >= D64_SECTORS[t - 1]:
+            raise ValueError(f'bad track/sector {track}/{sector}')
+        off = sum(D64_SECTORS[:t - 1]) + sector
+        if side:
+            off += sum(D64_SECTORS[:35])
+        return off * 256
+
+    def sector(self, track, sector):
+        o = self.offset(track, sector)
+        return self.data[o:o + 256]
+
+    def disk_name(self):
+        if self.kind == 'd81':
+            hdr = self.sector(40, 0)
+            return petscii_to_text(hdr[4:20]), petscii_to_text(hdr[22:27])
+        bam = self.sector(18, 0)
+        return petscii_to_text(bam[0x90:0xA0]), petscii_to_text(bam[0xA2:0xA7])
+
+    def directory(self):
+        """List of dicts: name (text), raw (bytes), type, closed, locked, blocks, ts."""
+        out, seen = [], set()
+        t, s = self.dir_ts
+        while t and (t, s) not in seen and len(seen) < 300:
+            seen.add((t, s))
+            try:
+                sec = self.sector(t, s)
+            except ValueError:
+                break                       # broken link (or not a CBM disk, e.g. CP/M)
+            for i in range(8):
+                e = sec[i * 32:(i + 1) * 32]
+                ftype = e[2]
+                if ftype == 0:
+                    continue
+                raw = e[5:21].rstrip(b'\xa0')
+                if not self._valid_entry(ftype, raw, e[3], e[4]):
+                    continue                # not a CBM entry (CP/M disks keep other data here)
+                out.append({'name': petscii_to_text(raw), 'raw': raw, 'type': FILE_TYPES.get(ftype & 7, '???'),
+                            'closed': bool(ftype & 0x80), 'locked': bool(ftype & 0x40),
+                            'blocks': e[30] | e[31] << 8, 'ts': (e[3], e[4])})
+            t, s = sec[0], sec[1]
+        return out
+
+    def _valid_entry(self, ftype, raw, t, s):
+        if ftype & 0x30 or (ftype & 0x0F) > (6 if self.kind == 'd81' else 4):
+            return False
+        bad = sum(1 for c in raw if not (0x20 <= c <= 0x5F or 0xC1 <= c <= 0xDA or c == 0xA0))
+        if not raw or bad > 2:
+            return False
+        if t == 0:
+            return (ftype & 7) == 0
+        try:
+            self.offset(t, s)
+        except ValueError:
+            return False
+        return True
+
+    def read_file(self, entry):
+        out, seen = bytearray(), set()
+        t, s = entry['ts']
+        while t:
+            if (t, s) in seen or len(seen) > 4000:
+                raise ValueError('broken sector chain')
+            seen.add((t, s))
+            sec = self.sector(t, s)
+            if sec[0] == 0:
+                out += sec[2:sec[1] + 1]
+                break
+            out += sec[2:]
+            t, s = sec[0], sec[1]
+        return bytes(out)
+
+
+def petscii_to_text(b):
+    out = []
+    for c in b:
+        if 0x41 <= c <= 0x5A or 0x30 <= c <= 0x39 or 0x20 <= c <= 0x2F or 0x3A <= c <= 0x40:
+            out.append(chr(c))
+        elif 0xC1 <= c <= 0xDA:
+            out.append(chr(c - 0x80))
+        elif c == 0xA0:
+            out.append(' ')
+        else:
+            out.append('·')
+    return ''.join(out).rstrip()
+
+
+# =================================================================== USB helpers ===
+def c64_ram_visible(ch):
+    """True when USB address 0 is C64 RAM (KERNAL vectors in place)."""
+    return ch.read_mem(0x0300, 12) == KERNAL_VECTORS
+
+
+def cpu_samples(ch):
+    """Sampled CPU addresses from the debug window, or None if the core has none."""
+    d = ch.read_mem(DEBUG_WINDOW, 0x20)
+    pcs = [d[o] | d[o + 1] << 8 for o in SAMPLE_PAIRS]
+    if all(p == 0xFFFF for p in pcs) or all(p == 0 for p in pcs):
+        return None, None
+    return pcs, d[2]
+
+
+ROM_IMAGE = 0x0F0000       # C64 port / Kawari: BASIC at +0, KERNAL at +$2000
+
+
+def read_as_cpu(ch, addr, n):
+    """Read C64 memory as the CPU sees it: BASIC and KERNAL ROM where $01 maps them in.
+    Needs the ROM copy the C64 port and Kawari cores keep at 0x0F0000; otherwise
+    (and for the I/O area) the RAM is returned. Returns (data, note)."""
+    data = bytearray(ch.read_mem(addr, n))
+    if ch.read_mem(ROM_IMAGE + 4, 8) != b'CBMBASIC':
+        return bytes(data), 'RAM only (this core has no ROM copy at $0F0000)'
+    pcs, port = cpu_samples(ch)
+    if port is None:
+        port = 0x37
+    hiram, loram = port & 2, port & 1
+    for lo, hi, img, on in ((0xA000, 0xC000, ROM_IMAGE, hiram and loram),
+                            (0xE000, 0x10000, ROM_IMAGE + 0x2000, hiram)):
+        a, b = max(addr, lo), min(addr + n, hi)
+        if on and a < b:
+            data[a - addr:b - addr] = ch.read_mem(img + a - lo, b - a)
+    io = addr < 0xE000 and addr + n > 0xD000 and (port & 3) and port & 4
+    return bytes(data), f'$01=${port:02X}' + ('; I/O area shows RAM' if io else '')
+
+
+def at_ready(ch):
+    """BASIC waiting for input: CPU in the KERNAL key loop (or, without CPU samples,
+    an empty keyboard buffer and the cursor enabled)."""
+    pcs, _ = cpu_samples(ch)
+    zp = ch.read_mem(0xC6, 8)
+    if zp[0] != 0:
+        return False
+    if pcs is None:
+        return ch.read_mem(0xCC, 1)[0] == 0
+    return sum(1 for p in pcs if p in READY_LOOP) >= len(pcs) // 2
+
+
+def wait_ready(ch, timeout=10.0):
+    end = time.time() + timeout
+    while time.time() < end:
+        try:
+            if c64_ram_visible(ch) and at_ready(ch):
+                return True
+        except Exception:      # noqa: BLE001 - core still starting
+            pass
+        time.sleep(0.4)
+    return False
+
+
+def type_keys(ch, text):
+    """Put up to 10 characters into the KERNAL keyboard buffer."""
+    b = text.encode('ascii')
+    if len(b) > 10:
+        raise ValueError('the keyboard buffer holds 10 characters')
+    ch.write_mem(0x0277, b)
+    ch.write_mem(0x00C6, bytes([len(b)]))
+
+
+def basic_start_line(prg_body, load):
+    """If the PRG is a BASIC program starting with 'SYS nnnn', return nnnn."""
+    if load != 0x0801 or len(prg_body) < 8:
+        return None
+    line = prg_body[4:prg_body.find(b'\0', 4)]
+    if line[:1] == b'\x9e':
+        digits = bytes(c for c in line[1:].lstrip(b' (') if 0x30 <= c <= 0x39)[:5]
+        if digits:
+            return int(digits)
+    return None
+
+
+def load_prg(ch, prg, progress=None):
+    """Write a PRG into C64 RAM like LOAD"name",8,1 would, set the BASIC pointers.
+    Returns (load address, end address)."""
+    if len(prg) < 3:
+        raise ValueError('PRG too short')
+    load = prg[0] | prg[1] << 8
+    body = prg[2:]
+    end = load + len(body)
+    if end > 0x10000:
+        raise ValueError(f'PRG from ${load:04X} with {len(body)} bytes runs past $FFFF')
+    ch.write_mem(load, body, progress)
+    lo, hi = end & 0xFF, end >> 8
+    ch.write_mem(0x00AE, bytes([lo, hi]))                     # end of load (KERNAL)
+    if load == 0x0801:
+        ch.write_mem(0x002D, bytes([lo, hi, lo, hi, lo, hi]))  # VARTAB, ARYTAB, STREND
+    return load, end
+
+
+# =================================================================== screen codes ===
+def screen_char(code, lower=False):
+    """Approximate text for a C64 screen code (reverse bit ignored)."""
+    c = code & 0x7F
+    if c == 0:
+        return '@'
+    if 1 <= c <= 26:
+        return chr(0x60 + c) if lower else chr(0x40 + c)
+    if 27 <= c <= 63:
+        return {28: '£', 30: '↑', 31: '←'}.get(c, chr(c))
+    if lower and 65 <= c <= 90:
+        return chr(c)
+    if c == 64:
+        return '─'
+    if c in (93, 66):
+        return '│'
+    if c == 96 or c == 32 + 64:
+        return ' '
+    if c in (102, 104, 127):
+        return '▒'
+    if c in (97, 98, 117, 116, 101, 103, 106, 118):
+        return '▌'
+    if c == 81:
+        return '●'
+    if c == 83:
+        return '♥'
+    if c == 90:
+        return '♦'
+    if c == 88:
+        return '♣'
+    if c == 65:
+        return '♠'
+    return '▒'
+
+
+# =================================================================== disassembler ===
+_MODES = {
+    'imp': (1, '{m}'), 'acc': (1, '{m} A'), 'imm': (2, '{m} #${b:02X}'), 'zp': (2, '{m} ${b:02X}'),
+    'zpx': (2, '{m} ${b:02X},X'), 'zpy': (2, '{m} ${b:02X},Y'), 'izx': (2, '{m} (${b:02X},X)'),
+    'izy': (2, '{m} (${b:02X}),Y'), 'abs': (3, '{m} ${w:04X}'), 'abx': (3, '{m} ${w:04X},X'),
+    'aby': (3, '{m} ${w:04X},Y'), 'ind': (3, '{m} (${w:04X})'), 'rel': (2, '{m} ${t:04X}'),
+}
+_OPS = {}
+
+
+def _def(spec):
+    for item in spec.split():
+        op, m, mode = item.split(':')
+        _OPS[int(op, 16)] = (m, mode)
+
+
+_def('00:BRK:imp 01:ORA:izx 05:ORA:zp 06:ASL:zp 08:PHP:imp 09:ORA:imm 0A:ASL:acc 0D:ORA:abs 0E:ASL:abs '
+     '10:BPL:rel 11:ORA:izy 15:ORA:zpx 16:ASL:zpx 18:CLC:imp 19:ORA:aby 1D:ORA:abx 1E:ASL:abx '
+     '20:JSR:abs 21:AND:izx 24:BIT:zp 25:AND:zp 26:ROL:zp 28:PLP:imp 29:AND:imm 2A:ROL:acc 2C:BIT:abs '
+     '2D:AND:abs 2E:ROL:abs 30:BMI:rel 31:AND:izy 35:AND:zpx 36:ROL:zpx 38:SEC:imp 39:AND:aby 3D:AND:abx '
+     '3E:ROL:abx 40:RTI:imp 41:EOR:izx 45:EOR:zp 46:LSR:zp 48:PHA:imp 49:EOR:imm 4A:LSR:acc 4C:JMP:abs '
+     '4D:EOR:abs 4E:LSR:abs 50:BVC:rel 51:EOR:izy 55:EOR:zpx 56:LSR:zpx 58:CLI:imp 59:EOR:aby 5D:EOR:abx '
+     '5E:LSR:abx 60:RTS:imp 61:ADC:izx 65:ADC:zp 66:ROR:zp 68:PLA:imp 69:ADC:imm 6A:ROR:acc 6C:JMP:ind '
+     '6D:ADC:abs 6E:ROR:abs 70:BVS:rel 71:ADC:izy 75:ADC:zpx 76:ROR:zpx 78:SEI:imp 79:ADC:aby 7D:ADC:abx '
+     '7E:ROR:abx 81:STA:izx 84:STY:zp 85:STA:zp 86:STX:zp 88:DEY:imp 8A:TXA:imp 8C:STY:abs 8D:STA:abs '
+     '8E:STX:abs 90:BCC:rel 91:STA:izy 94:STY:zpx 95:STA:zpx 96:STX:zpy 98:TYA:imp 99:STA:aby 9A:TXS:imp '
+     '9D:STA:abx A0:LDY:imm A1:LDA:izx A2:LDX:imm A4:LDY:zp A5:LDA:zp A6:LDX:zp A8:TAY:imp A9:LDA:imm '
+     'AA:TAX:imp AC:LDY:abs AD:LDA:abs AE:LDX:abs B0:BCS:rel B1:LDA:izy B4:LDY:zpx B5:LDA:zpx B6:LDX:zpy '
+     'B8:CLV:imp B9:LDA:aby BA:TSX:imp BC:LDY:abx BD:LDA:abx BE:LDX:aby C0:CPY:imm C1:CMP:izx C4:CPY:zp '
+     'C5:CMP:zp C6:DEC:zp C8:INY:imp C9:CMP:imm CA:DEX:imp CC:CPY:abs CD:CMP:abs CE:DEC:abs D0:BNE:rel '
+     'D1:CMP:izy D5:CMP:zpx D6:DEC:zpx D8:CLD:imp D9:CMP:aby DD:CMP:abx DE:DEC:abx E0:CPX:imm E1:SBC:izx '
+     'E4:CPX:zp E5:SBC:zp E6:INC:zp E8:INX:imp E9:SBC:imm EA:NOP:imp EC:CPX:abs ED:SBC:abs EE:INC:abs '
+     'F0:BEQ:rel F1:SBC:izy F5:SBC:zpx F6:INC:zpx F8:SED:imp F9:SBC:aby FD:SBC:abx FE:INC:abx')
+# common undocumented opcodes
+_def('03:SLO:izx 07:SLO:zp 0F:SLO:abs 13:SLO:izy 17:SLO:zpx 1B:SLO:aby 1F:SLO:abx 23:RLA:izx 27:RLA:zp '
+     '2F:RLA:abs 33:RLA:izy 37:RLA:zpx 3B:RLA:aby 3F:RLA:abx 43:SRE:izx 47:SRE:zp 4F:SRE:abs 53:SRE:izy '
+     '57:SRE:zpx 5B:SRE:aby 5F:SRE:abx 63:RRA:izx 67:RRA:zp 6F:RRA:abs 73:RRA:izy 77:RRA:zpx 7B:RRA:aby '
+     '7F:RRA:abx 83:SAX:izx 87:SAX:zp 8F:SAX:abs 97:SAX:zpy A3:LAX:izx A7:LAX:zp AF:LAX:abs B3:LAX:izy '
+     'B7:LAX:zpy BF:LAX:aby C3:DCP:izx C7:DCP:zp CF:DCP:abs D3:DCP:izy D7:DCP:zpx DB:DCP:aby DF:DCP:abx '
+     'E3:ISC:izx E7:ISC:zp EF:ISC:abs F3:ISC:izy F7:ISC:zpx FB:ISC:aby FF:ISC:abx 0B:ANC:imm 4B:ALR:imm '
+     '6B:ARR:imm CB:AXS:imm EB:SBC:imm')
+
+
+def disassemble(data, base, count=None):
+    """Yield (address, bytes, text, documented) for data starting at base."""
+    i, n = 0, 0
+    while i < len(data) and (count is None or n < count):
+        op = data[i]
+        m, mode = _OPS.get(op, ('???', 'imp'))
+        size, fmt = _MODES[mode]
+        if i + size > len(data):
+            break
+        b = data[i + 1] if size > 1 else 0
+        w = data[i + 1] | data[i + 2] << 8 if size == 3 else 0
+        t = (base + i + 2 + (b - 256 if b & 0x80 else b)) & 0xFFFF
+        text = fmt.format(m=m, b=b, w=w, t=t)
+        documented = op in _OPS and op not in _ILLEGAL
+        yield base + i, bytes(data[i:i + size]), text, documented
+        i += size
+        n += 1
+
+
+_ILLEGAL = {op for op in _OPS if _OPS[op][0] in ('SLO', 'RLA', 'SRE', 'RRA', 'SAX', 'LAX', 'DCP', 'ISC',
+                                                  'ANC', 'ALR', 'ARR', 'AXS')} | {0xEB}

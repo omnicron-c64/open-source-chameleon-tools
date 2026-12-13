@@ -21,8 +21,9 @@ ChacoError = chaco.ChacoError
 
 
 class Job:
-    def __init__(self, name, fn, done=None, failed=None, quiet=False):
+    def __init__(self, name, fn, done=None, failed=None, quiet=False, light=False):
         self.name, self.fn, self.done, self.failed, self.quiet = name, fn, done, failed, quiet
+        self.light = light              # short read/write that may wait in the queue
 
 
 class Device:
@@ -34,17 +35,23 @@ class Device:
         self.ch = None
         self.busy = False
         self.user_jobs = 0              # queued or running jobs that are not background polls
+        self.heavy_jobs = 0             # of those: flash, backup and other long jobs
         self.last_started = None        # slot this program last started (None = unknown)
         threading.Thread(target=self._run, daemon=True).start()
 
     # --- called from the GUI thread ------------------------------------------------
-    def submit(self, name, fn, done=None, failed=None, quiet=False):
+    def submit(self, name, fn, done=None, failed=None, quiet=False, light=False):
         if not quiet:
             self.user_jobs += 1
-        self.jobs.put(Job(name, fn, done, failed, quiet))
+            if not light:
+                self.heavy_jobs += 1
+        self.jobs.put(Job(name, fn, done, failed, quiet, light))
 
     def user_busy(self):
         return self.user_jobs > 0
+
+    def heavy_busy(self):
+        return self.heavy_jobs > 0
 
     def idle(self):
         return not self.busy and self.jobs.empty()
@@ -94,6 +101,8 @@ class Device:
                 self.busy = False
                 if not job.quiet:
                     self.user_jobs -= 1
+                    if not job.light:
+                        self.heavy_jobs -= 1
                     self._post('end', job.name)
 
 

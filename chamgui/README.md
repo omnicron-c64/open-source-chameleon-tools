@@ -43,6 +43,34 @@ program can use the Chameleon's USB connection at a time.
 - Fill it from a backup ("Add cores to library" on the Backups tab), from a
   slot (Full check), or from `.rbf` files.
 
+**C64** (for C64 cores that show C64 RAM over USB: the C64 port and the
+Kawari cart core)
+- Runs a `.prg`, or a PRG picked from the directory of a `.d64`, `.d71` or
+  `.d81` image (open the file, or drop it on the tab). The program is written
+  into RAM at its load address, the BASIC pointers are set as `LOAD` would set
+  them, and `RUN` (BASIC at `$0801`) or `SYS <address>` is typed into the
+  keyboard buffer. By default the core is restarted first and ChamGUI waits
+  for the READY prompt.
+- Screen: the 40x25 text screen from RAM (screen page from `$0288`, or any
+  address), upper or lower case, reverse characters; no colours (colour RAM
+  is I/O). Optional refresh every second.
+- Memory: hex view with paging, write bytes, save a range as `.prg` or raw,
+  load a file at an address. "ROMs as the CPU sees them" shows BASIC and
+  KERNAL ROM where `$01` maps them in, using the ROM copy these cores keep at
+  `0x0F0000`.
+- Disassembly: 6502 including the common undocumented opcodes; "Where is the
+  CPU?" disassembles around the sampled CPU addresses and marks them.
+- CPU: the 12 address-bus samples from the debug window at `0x40000000`, the
+  value of `$01`, and the most frequent addresses.
+- Quick reads wait in a queue; only long jobs (flash, backups) refuse to start
+  while something else runs.
+
+The OEM Chameleon core (slot 0, "chameleon beta9r") is not supported yet:
+started over USB it stays in its start-up state, and USB reads return
+placeholder bytes instead of C64 RAM. The manual says the OEM core puts C64
+RAM at USB address 0 like the others, so it should work once it reaches its
+C64 mode.
+
 **Backups**
 - Backs up one slot (about 1 minute) or the whole 16 MB flash (about 17
   minutes). Each backup records its time, SHA256, the core names inside it and
@@ -101,6 +129,8 @@ another folder):
 | `device.py` | background worker thread that owns the USB connection and runs one job at a time; flash helpers |
 | `store.py` | backups, index, history and settings |
 | `library.py` | build library, fingerprints, slot state |
+| `c64.py` | disk images, PRG loading and start, ROM view, CPU samples, 6502 disassembler |
+| `c64tab.py` | the C64 tab and the disk directory window |
 | `app.py` | the window |
 
 ## Tested
@@ -109,13 +139,14 @@ On a Chameleon V1 with USB firmware 10h, Windows 10, Python 3.10: slot list,
 start, slot backup, automatic backup followed by flash and verify of a 1 MB
 slot (about 3 minutes), import of a full backup, device status; filling the
 library from a full backup (16 cores), identifying all 16 slots, full check of
-a slot, flashing a revision from the library.
+a slot, flashing a revision from the library; on the C64 port core a BASIC
+program (RUN), machine code (SYS without reset) and a PRG picked from a `.d81`,
+screen, memory with ROMs, disassembly and CPU samples; on the Kawari core a
+BASIC program.
 
 ## Planned
 
-1. C64 cores: run a PRG (also picked from `.d64`, `.d71` and `.d81` images),
-   memory viewer and editor, screen viewer, 6502 disassembler.
-2. Kawari panel, CPU profiler, console window using `chaco.py listen`.
-3. Breakpoints and a remote monitor over the `9Eh` channel.
-4. CRT images: needs a small USB load entry point in each core (C64 port,
+1. Kawari panel, CPU profiler, console window using `chaco.py listen`.
+2. Breakpoints and a remote monitor over the `9Eh` channel.
+3. CRT images: needs a small USB load entry point in each core (C64 port,
    C128), because the core has to be told the cartridge type and bank layout.

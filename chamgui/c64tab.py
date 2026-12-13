@@ -1,0 +1,586 @@
+"""The C64 tab: run PRGs (also from .d64/.d71/.d81), screen viewer, memory
+viewer and editor, disassembler, CPU samples."""
+import collections
+import os
+import time
+import tkinter as tk
+from tkinter import filedialog, messagebox, simpledialog, ttk
+
+from . import c64
+from .device import ChacoError
+
+APP = 'ChamGUI'
+DISK_EXT = ('.d64', '.d71', '.d81')
+C64_BG, C64_FG = '#4040e0', '#a0a0ff'
+
+
+def parse_num(text, default=None):
+    t = (text or '').strip().lower().replace('$', '0x')
+    if not t:
+        return default
+    return int(t, 0) if t.startswith('0x') else int(t, 16) if any(c in 'abcdef' for c in t) else int(t)
+
+
+class C64Tab:
+    def __init__(self, app, nb):
+        self.app = app
+        self.root = app.root
+        self.auto_job = None
+        f = ttk.Frame(nb, padding=8)
+        nb.add(f, text='C64')
+        self.frame = f
+
+        bar = ttk.Frame(f)
+        bar.pack(fill='x', pady=(0, 6))
+        ttk.Button(bar, text='Run PRG or disk image...', command=self.open_file).pack(side='left', padx=(0, 4))
+        ttk.Button(bar, text='Reset C64', command=self.reset_c64).pack(side='left', padx=(0, 4))
+        ttk.Button(bar, text='Check', command=self.check).pack(side='left', padx=(0, 4))
+        self.reset_first = tk.BooleanVar(value=app.store.settings.get('c64_reset_first', True))
+        ttk.Checkbutton(bar, text='Reset the C64 before running', variable=self.reset_first,
+                        command=self._save).pack(side='left', padx=12)
+        self.status = tk.StringVar(value='Works with C64 cores that show C64 RAM over USB '
+                                         '(C64 port, Kawari). Press Check.')
+        ttk.Label(f, textvariable=self.status, foreground='#444').pack(anchor='w', pady=(0, 6))
+
+        sub = ttk.Notebook(f)
+        sub.pack(fill='both', expand=True)
+        self._build_screen(sub)
+        self._build_memory(sub)
+        self._build_disasm(sub)
+        self._build_cpu(sub)
+        hint = ('Running a program writes it into C64 RAM, sets the BASIC pointers and types RUN '
+                '(or SYS) into the keyboard buffer, like LOAD"*",8,1 followed by RUN.')
+        if app.dnd:
+            hint += ' Drop a .prg, .d64, .d71 or .d81 file here to run it.'
+            f.drop_target_register(app.dnd.DND_FILES)
+            f.dnd_bind('<<Drop>>', lambda ev: self.open_file(self.root.tk.splitlist(ev.data)[0]))
+        ttk.Label(f, text=hint, foreground='#555', wraplength=1000, justify='left').pack(anchor='w', pady=(4, 0))
+        self._tick()
+
+    def _save(self):
+        self.app.store.settings['c64_reset_first'] = bool(self.reset_first.get())
+        self.app.store.save_settings()
+
+    # ------------------------------------------------------------------ widgets ---
+    def _view(self, parent, width=80, height=20, **kw):
+        fr = ttk.Frame(parent)
+        fr.pack(fill='both', expand=True)
+        t = tk.Text(fr, width=width, height=height, wrap='none', font=('Consolas', 10), **kw)
+        sb = ttk.Scrollbar(fr, command=t.yview)
+        t.configure(yscrollcommand=sb.set, state='disabled')
+        t.pack(side='left', fill='both', expand=True)
+        sb.pack(side='right', fill='y')
+        return t
+
+    @staticmethod
+    def _set(t, text):
+        t.configure(state='normal')
+        t.delete('1.0', 'end')
+        t.insert('end', text)
+        t.configure(state='disabled')
+
+    def _build_screen(self, nb):
+        f = ttk.Frame(nb, padding=6)
+        nb.add(f, text='Screen')
+        bar = ttk.Frame(f)
+        bar.pack(fill='x', pady=(0, 4))
+        ttk.Button(bar, text='Refresh', command=self.read_screen).pack(side='left')
+        self.scr_auto = tk.BooleanVar(value=False)
+        ttk.Checkbutton(bar, text='Refresh every second', variable=self.scr_auto).pack(side='left', padx=8)
+        ttk.Label(bar, text='Screen at').pack(side='left', padx=(12, 2))
+        self.scr_addr = tk.StringVar(value='auto')
+        ttk.Entry(bar, textvariable=self.scr_addr, width=7).pack(side='left')
+        self.scr_lower = tk.BooleanVar(value=False)
+        ttk.Checkbutton(bar, text='Lower case', variable=self.scr_lower).pack(side='left', padx=8)
+        ttk.Label(bar, text='("auto" uses the KERNAL screen page at $0288; colours are not shown)',
+                  foreground='#666').pack(side='left', padx=6)
+        self.scr = tk.Text(f, width=42, height=27, font=('Consolas', 14), bg=C64_BG, fg=C64_FG,
+                           relief='flat', padx=10, pady=8, state='disabled', cursor='arrow')
+        self.scr.tag_configure('rev', background=C64_FG, foreground=C64_BG)
+        self.scr.pack(anchor='w')
+
+    def _build_memory(self, nb):
+        f = ttk.Frame(nb, padding=6)
+        nb.add(f, text='Memory')
+        bar = ttk.Frame(f)
+        bar.pack(fill='x', pady=(0, 4))
+        ttk.Label(bar, text='Address').pack(side='left')
+        self.mem_addr = tk.StringVar(value='$0000')
+        e = ttk.Entry(bar, textvariable=self.mem_addr, width=10)
+        e.pack(side='left', padx=(2, 8))
+        e.bind('<Return>', lambda ev: self.read_memory())
+        ttk.Label(bar, text='Length').pack(side='left')
+        self.mem_len = tk.StringVar(value='$100')
+        ttk.Entry(bar, textvariable=self.mem_len, width=7).pack(side='left', padx=(2, 8))
+        ttk.Button(bar, text='Read', command=self.read_memory).pack(side='left', padx=2)
+        ttk.Button(bar, text='Page ↑', command=lambda: self._page(-1)).pack(side='left', padx=2)
+        ttk.Button(bar, text='Page ↓', command=lambda: self._page(1)).pack(side='left', padx=2)
+        ttk.Separator(bar, orient='vertical').pack(side='left', fill='y', padx=6)
+        ttk.Button(bar, text='Write bytes...', command=self.write_bytes).pack(side='left', padx=2)
+        ttk.Button(bar, text='Save to file...', command=self.save_memory).pack(side='left', padx=2)
+        ttk.Button(bar, text='Load file...', command=self.load_file).pack(side='left', padx=2)
+        self.as_cpu = tk.BooleanVar(value=True)
+        ttk.Checkbutton(bar, text='ROMs as the CPU sees them', variable=self.as_cpu).pack(side='left', padx=8)
+        self.mem = self._view(f, 78, 20)
+        self.mem_note = tk.StringVar(value='')
+        ttk.Label(f, textvariable=self.mem_note, foreground='#444').pack(anchor='w', pady=(4, 0))
+        ttk.Label(f, text='Reads show C64 RAM; with "ROMs as the CPU sees them", BASIC and KERNAL ROM appear '
+                         'where $01 maps them in (C64 port and Kawari cores). The I/O area at $D000-$DFFF always '
+                         'shows the RAM beneath it. Writes always go to RAM. Numbers: $C000, 0xC000 or 49152.',
+                  foreground='#666', wraplength=1000, justify='left').pack(anchor='w', pady=(2, 0))
+
+    def _build_disasm(self, nb):
+        f = ttk.Frame(nb, padding=6)
+        nb.add(f, text='Disassembly')
+        bar = ttk.Frame(f)
+        bar.pack(fill='x', pady=(0, 4))
+        ttk.Label(bar, text='Address').pack(side='left')
+        self.dis_addr = tk.StringVar(value='$0801')
+        e = ttk.Entry(bar, textvariable=self.dis_addr, width=10)
+        e.pack(side='left', padx=(2, 8))
+        e.bind('<Return>', lambda ev: self.disassemble())
+        ttk.Button(bar, text='Disassemble', command=self.disassemble).pack(side='left', padx=2)
+        ttk.Button(bar, text='Next', command=self.dis_next).pack(side='left', padx=2)
+        ttk.Button(bar, text='Where is the CPU?', command=self.dis_cpu).pack(side='left', padx=8)
+        self.dis = self._view(f, 70, 20)
+        self.dis.tag_configure('ill', foreground='#a05000')
+        self.dis.tag_configure('pc', background='#ffff90')
+        self.dis_end = None
+
+    def _build_cpu(self, nb):
+        f = ttk.Frame(nb, padding=6)
+        nb.add(f, text='CPU')
+        bar = ttk.Frame(f)
+        bar.pack(fill='x', pady=(0, 4))
+        ttk.Button(bar, text='Sample', command=self.read_cpu).pack(side='left')
+        self.cpu_auto = tk.BooleanVar(value=False)
+        ttk.Checkbutton(bar, text='Sample every second', variable=self.cpu_auto).pack(side='left', padx=8)
+        self.cpu = self._view(f, 70, 16)
+        ttk.Label(f, text='The C64 port and Kawari cores take 12 samples of the CPU address bus; where they '
+                         'cluster is where the program spends its time. Other cores have no samples.',
+                  foreground='#666', wraplength=1000, justify='left').pack(anchor='w', pady=(4, 0))
+
+    # ------------------------------------------------------------------- helpers ---
+    def run(self, name, fn, done=None, quiet=False, light=True):
+        self.app.run(name, fn, done=done, quiet=quiet, light=light)
+
+    def _target_slot(self):
+        slot = self.app.dev.last_started
+        if slot is not None:
+            return slot
+        guess = next((s for s in range(16) if self.app.slots[s] and any(
+            k in self.app.slots[s]['name'].lower() for k in ('c64', 'kawari', 'chameleon'))), 0)
+        return simpledialog.askinteger(APP, 'Which slot holds the running C64 core?\n'
+                                            '(ChamGUI did not start it, so it does not know.)',
+                                       initialvalue=guess, minvalue=0, maxvalue=15, parent=self.root)
+
+    def _tick(self):
+        """Auto refresh for the screen and CPU views (skipped while something else runs)."""
+        try:
+            idle = self.app.dev.idle() and not self.app.dev.user_busy()
+            if idle and self.app.nb.select() == str(self.frame):
+                if self.scr_auto.get():
+                    self.read_screen(quiet=True)
+                elif self.cpu_auto.get():
+                    self.read_cpu(quiet=True)
+        finally:
+            self.root.after(1000, self._tick)
+
+    # ------------------------------------------------------------------- running ---
+    def open_file(self, path=None):
+        if not path:
+            path = filedialog.askopenfilename(
+                title='Run a C64 program', filetypes=[('C64 programs and disks', '*.prg *.d64 *.d71 *.d81'),
+                                                      ('All files', '*.*')])
+        if not path:
+            return
+        try:
+            data = open(path, 'rb').read()
+        except OSError as e:
+            messagebox.showerror(APP, str(e))
+            return
+        if path.lower().endswith(DISK_EXT):
+            try:
+                disk = c64.DiskImage(data, os.path.basename(path))
+            except ValueError as e:
+                messagebox.showerror(APP, str(e))
+                return
+            DiskPicker(self, disk, os.path.basename(path))
+        else:
+            self.run_prg(data, os.path.basename(path))
+
+    def run_prg(self, prg, label):
+        if len(prg) < 3:
+            messagebox.showerror(APP, f'{label} is too short to be a PRG.')
+            return
+        load = prg[0] | prg[1] << 8
+        end = load + len(prg) - 2
+        if end > 0x10000:
+            messagebox.showerror(APP, f'{label}: loads at ${load:04X} and runs past $FFFF.')
+            return
+        if load == 0x0801:
+            cmd = 'RUN'
+            sysaddr = c64.basic_start_line(prg[2:], load)
+            what = 'BASIC program' + (f' (starts with SYS {sysaddr})' if sysaddr else '')
+        else:
+            ans = simpledialog.askstring(APP, f'{label} loads at ${load:04X}-${end - 1:04X}, not at the BASIC '
+                                              'start.\n\nStart it with SYS at which address? '
+                                              '(leave empty to only load it)',
+                                         initialvalue=str(load), parent=self.root)
+            if ans is None:
+                return
+            try:
+                addr = parse_num(ans) if ans.strip() else None
+            except ValueError:
+                messagebox.showerror(APP, f'Not a number: {ans}')
+                return
+            cmd = f'SYS{addr}' if addr is not None else None
+            what = f'machine code at ${load:04X}'
+        reset = bool(self.reset_first.get())
+        slot = self._target_slot() if reset else None
+        if reset and slot is None:
+            return
+
+        def job(ch, p):
+            if reset:
+                ch.start_core(slot)
+                self.app.dev.last_started = slot
+                time.sleep(1.5)
+                if not c64.wait_ready(ch, 15):
+                    raise ChacoError(f'slot {slot} did not reach the READY prompt with C64 RAM visible over USB. '
+                                     'Is it a C64 core with USB memory access, and is the SD card in?')
+            else:
+                if not c64.c64_ram_visible(ch):
+                    raise ChacoError('C64 RAM is not visible over USB: is a C64 core running?')
+                if not c64.at_ready(ch):
+                    raise ChacoError('The C64 is not waiting at the READY prompt. Tick "Reset the C64 '
+                                     'before running", or get it to READY first.')
+            ld, en = c64.load_prg(ch, prg, lambda d: p(d, len(prg) - 2, f'Writing {label}'))
+            if cmd:
+                c64.type_keys(ch, cmd + '\r')
+            return ld, en
+
+        def done(res):
+            ld, en = res
+            self.app.say(f'{label}: {what}, ${ld:04X}-${en - 1:04X} written'
+                         + (f', typed {cmd}.' if cmd else ' (not started).'))
+            self.app.history('run prg', name=label, load=f'${ld:04X}', end=f'${en:04X}', command=cmd, slot=slot)
+            self.app._fill_slots()
+        self.run(f'Running {label}', job, done=done, light=False)
+
+    def reset_c64(self):
+        slot = self._target_slot()
+        if slot is None:
+            return
+
+        def job(ch, p):
+            ch.start_core(slot)
+            self.app.dev.last_started = slot
+            time.sleep(1.5)
+            return c64.wait_ready(ch, 15)
+        self.run('Resetting the C64', job,
+                 done=lambda ok: self.app.say(f'Slot {slot} restarted' + (', READY.' if ok else
+                                              '; no READY prompt seen over USB.')))
+
+    def check(self):
+        def job(ch, p):
+            vis = c64.c64_ram_visible(ch)
+            pcs, port = c64.cpu_samples(ch)
+            ready = c64.at_ready(ch) if vis else False
+            return vis, pcs, port, ready
+
+        def done(res):
+            vis, pcs, port, ready = res
+            if not vis:
+                self.status.set('C64 RAM is not visible over USB (no C64 core running, or the core is in its '
+                                'menu, or it has no USB memory access).')
+            else:
+                s = 'C64 RAM visible over USB'
+                s += ', CPU samples available' if pcs else ', no CPU samples (core has no debug window)'
+                s += ', at READY.' if ready else ', not at READY (a program is running).'
+                self.status.set(s)
+        self.run('Checking the C64', job, done=done)
+
+    # -------------------------------------------------------------------- screen ---
+    def read_screen(self, quiet=False):
+        txt = self.scr_addr.get().strip().lower()
+        try:
+            fixed = None if txt in ('', 'auto') else parse_num(txt)
+        except ValueError:
+            messagebox.showerror(APP, f'Not an address: {txt}')
+            return
+
+        def job(ch, p):
+            addr = fixed if fixed is not None else ch.read_mem(0x0288, 1)[0] << 8
+            return addr, ch.read_mem(addr, 1000)
+
+        def done(res):
+            addr, data = res
+            lower = bool(self.scr_lower.get())
+            self.scr.configure(state='normal')
+            self.scr.delete('1.0', 'end')
+            for row in range(25):
+                for col in range(40):
+                    code = data[row * 40 + col]
+                    self.scr.insert('end', c64.screen_char(code, lower), ('rev',) if code & 0x80 else ())
+                if row < 24:
+                    self.scr.insert('end', '\n')
+            self.scr.configure(state='disabled')
+            if not quiet:
+                self.app.say(f'Screen read from ${addr:04X}.')
+        self.run('Reading the screen', job, done=done, quiet=quiet)
+
+    # -------------------------------------------------------------------- memory ---
+    def _range(self):
+        try:
+            a = parse_num(self.mem_addr.get(), 0) & 0xFFFF
+            n = max(1, min(parse_num(self.mem_len.get(), 0x100), 0x10000 - a))
+        except ValueError:
+            messagebox.showerror(APP, 'Address and length must be numbers ($C000, 0xC000 or 49152).')
+            return None
+        return a, n
+
+    def _page(self, d):
+        r = self._range()
+        if r:
+            a, n = r
+            self.mem_addr.set(f'${(a + d * n) & 0xFFFF:04X}')
+            self.read_memory()
+
+    def read_memory(self):
+        r = self._range()
+        if not r:
+            return
+        a, n = r
+        def done(res):
+            data, note = res
+            self._set(self.mem, self._hexdump(data, a))
+            self.mem_note.set(f'${a:04X}-${a + n - 1:04X}: {note}')
+        self.run(f'Reading ${a:04X}', lambda ch, p: self._read(ch, a, n), done=done)
+
+    def _read(self, ch, a, n):
+        if self.as_cpu.get():
+            return c64.read_as_cpu(ch, a, n)
+        return ch.read_mem(a, n), 'RAM'
+
+    @staticmethod
+    def _hexdump(data, base):
+        out = []
+        for i in range(0, len(data), 16):
+            row = data[i:i + 16]
+            hx = ' '.join(f'{b:02X}' for b in row[:8]) + '  ' + ' '.join(f'{b:02X}' for b in row[8:])
+            asc = ''.join(chr(b) if 32 <= b < 127 else '.' for b in row)
+            out.append(f'${base + i:04X}  {hx:<48}  {asc}')
+        return '\n'.join(out)
+
+    def write_bytes(self):
+        ans = simpledialog.askstring(APP, 'Write bytes into C64 RAM.\nFormat: address followed by hex bytes, '
+                                          'for example:\n  $D020 00\n  $C000 A9 00 8D 20 D0 60', parent=self.root)
+        if not ans:
+            return
+        parts = ans.replace(',', ' ').split()
+        try:
+            addr = parse_num(parts[0])
+            data = bytes(int(x.lstrip('$'), 16) for x in parts[1:])
+        except (ValueError, IndexError):
+            messagebox.showerror(APP, 'Could not read that. Example: $C000 A9 00 60')
+            return
+        if not data or addr + len(data) > 0x10000:
+            messagebox.showerror(APP, 'Give an address and at least one byte, inside $0000-$FFFF.')
+            return
+
+        def done(_):
+            self.app.say(f'Wrote {len(data)} bytes at ${addr:04X}.')
+            self.app.history('write memory', addr=f'${addr:04X}', bytes=data.hex(' '))
+            self.read_memory()
+        self.run(f'Writing ${addr:04X}', lambda ch, p: ch.write_mem(addr, data), done=done)
+
+    def save_memory(self):
+        r = self._range()
+        if not r:
+            return
+        a, n = r
+        prg = messagebox.askyesno(APP, 'Save as a PRG (with the 2-byte load address)?\n\nNo = raw bytes.')
+        path = filedialog.asksaveasfilename(title='Save C64 memory', defaultextension='.prg' if prg else '.bin',
+                                            initialfile=f'mem_{a:04x}.{"prg" if prg else "bin"}')
+        if not path:
+            return
+
+        def done(data):
+            with open(path, 'wb') as f:
+                f.write((bytes([a & 0xFF, a >> 8]) if prg else b'') + data)
+            self.app.say(f'Saved ${a:04X}-${a + n - 1:04X} to {path}.')
+        self.run(f'Reading ${a:04X}', lambda ch, p: ch.read_mem(a, n, lambda d: p(d, n, 'Reading memory')),
+                 done=done)
+
+    def load_file(self):
+        path = filedialog.askopenfilename(title='Load a file into C64 RAM',
+                                          filetypes=[('PRG or raw', '*.prg *.bin'), ('All files', '*.*')])
+        if not path:
+            return
+        data = open(path, 'rb').read()
+        is_prg = path.lower().endswith('.prg') and len(data) > 2
+        default = f'${data[0] | data[1] << 8:04X}' if is_prg else self.mem_addr.get()
+        ans = simpledialog.askstring(APP, f'Load {os.path.basename(path)} at which address?'
+                                          + ('\n(PRG: its own load address is filled in)' if is_prg else ''),
+                                     initialvalue=default, parent=self.root)
+        if not ans:
+            return
+        addr = parse_num(ans)
+        body = data[2:] if is_prg else data
+        if addr + len(body) > 0x10000:
+            messagebox.showerror(APP, 'That runs past $FFFF.')
+            return
+        self.run(f'Loading {os.path.basename(path)}',
+                 lambda ch, p: ch.write_mem(addr, body, lambda d: p(d, len(body), 'Writing memory')),
+                 done=lambda _: self.app.say(f'{os.path.basename(path)}: {len(body)} bytes at ${addr:04X}.'))
+
+    # ----------------------------------------------------------------- disassembly ---
+    def disassemble(self, addr=None, mark=None):
+        try:
+            a = parse_num(self.dis_addr.get(), 0) & 0xFFFF if addr is None else addr
+        except ValueError:
+            messagebox.showerror(APP, 'Not an address.')
+            return
+        self.dis_addr.set(f'${a:04X}')
+        n = min(0x80, 0x10000 - a)
+
+        def done(res):
+            data, note = res
+            self.dis.configure(state='normal')
+            self.dis.delete('1.0', 'end')
+            last = a
+            for ad, b, text, ok in c64.disassemble(data, a, 40):
+                tags = []
+                if not ok:
+                    tags.append('ill')
+                if mark and ad in mark:
+                    tags.append('pc')
+                hits = f'   <- CPU x{mark[ad]}' if mark and ad in mark else ''
+                self.dis.insert('end', f'${ad:04X}  {b.hex(" ").upper():<9} {text}{hits}\n', tuple(tags))
+                last = ad + len(b)
+            self.dis.insert('end', f'\n({note})')
+            self.dis.configure(state='disabled')
+            self.dis_end = last
+        self.run(f'Reading ${a:04X}', lambda ch, p: self._read(ch, a, n), done=done)
+
+    def dis_next(self):
+        if self.dis_end is not None:
+            self.disassemble(self.dis_end & 0xFFFF)
+
+    def dis_cpu(self):
+        def done(res):
+            pcs, port = res
+            if not pcs:
+                messagebox.showinfo(APP, 'This core has no CPU samples.')
+                return
+            count = collections.Counter(pcs)
+            start = max(0, min(pcs) - 8) if max(pcs) - min(pcs) < 0x60 else count.most_common(1)[0][0] - 8
+            self.disassemble(start & 0xFFFF, count)
+        self.run('Sampling the CPU', lambda ch, p: c64.cpu_samples(ch), done=done)
+
+    # ------------------------------------------------------------------------ CPU ---
+    def read_cpu(self, quiet=False):
+        def done(res):
+            pcs, port = res
+            if not pcs:
+                self._set(self.cpu, 'No CPU samples: this core has no debug window at $40000000.')
+                return
+            count = collections.Counter(pcs)
+            lines = [f'CPU port $01 = ${port:02X}  (LORAM {port & 1}, HIRAM {port >> 1 & 1}, CHAREN {port >> 2 & 1})',
+                     '', 'Samples (address bus):']
+            lines.append('  ' + ' '.join(f'${p:04X}' for p in pcs))
+            lines.append('')
+            lines.append('Most frequent:')
+            for addr, n in count.most_common(6):
+                lines.append(f'  ${addr:04X}  x{n}  {region(addr)}')
+            if all(p in c64.READY_LOOP for p in pcs):
+                lines.append('\nThe CPU is in the KERNAL keyboard loop: BASIC is at READY.')
+            self._set(self.cpu, '\n'.join(lines))
+        self.run('Sampling the CPU', lambda ch, p: c64.cpu_samples(ch), done=done, quiet=quiet)
+
+
+def region(a):
+    if a < 0x100:
+        return 'zero page'
+    if a < 0x200:
+        return 'stack'
+    if a < 0x400:
+        return 'system area'
+    if a < 0x800:
+        return 'screen (default)'
+    if 0xA000 <= a < 0xC000:
+        return 'BASIC ROM (or RAM)'
+    if 0xD000 <= a < 0xE000:
+        return 'I/O'
+    if a >= 0xE000:
+        return 'KERNAL ROM (or RAM)'
+    return 'RAM'
+
+
+class DiskPicker:
+    """Directory of a disk image; double-click (or Run) a PRG to run it."""
+
+    def __init__(self, tab, disk, label):
+        self.tab, self.disk, self.label = tab, disk, label
+        w = self.win = tk.Toplevel(tab.root)
+        name, did = disk.disk_name()
+        w.title(f'{label} - {disk.kind.upper()}')
+        w.geometry('520x420')
+        w.transient(tab.root)
+        ttk.Label(w, text=f'"{name}" {did}    ({disk.kind.upper()}, {disk.tracks} tracks)',
+                  font=('Consolas', 11, 'bold')).pack(anchor='w', padx=8, pady=(8, 4))
+        self.tv = ttk.Treeview(w, columns=('blocks', 'name', 'type'), show='headings', selectmode='browse')
+        for c, t, wd in (('blocks', 'Blocks', 60), ('name', 'Name', 260), ('type', 'Type', 80)):
+            self.tv.heading(c, text=t)
+            self.tv.column(c, width=wd, anchor='w')
+        self.tv.pack(fill='both', expand=True, padx=8)
+        self.entries = disk.directory()
+        first_prg = None
+        for i, e in enumerate(self.entries):
+            typ = e['type'] + ('' if e['closed'] else '*') + ('<' if e['locked'] else '')
+            self.tv.insert('', 'end', iid=str(i), values=(e['blocks'], f'"{e["name"]}"', typ))
+            if first_prg is None and e['type'] == 'PRG':
+                first_prg = str(i)
+        if first_prg:
+            self.tv.selection_set(first_prg)
+        if not self.entries:
+            ttk.Label(w, text='No CBM directory entries (a CP/M disk, or an empty one).',
+                      foreground='#a00').pack(anchor='w', padx=8)
+        self.tv.bind('<Double-1>', lambda ev: self.go())
+        bar = ttk.Frame(w)
+        bar.pack(fill='x', padx=8, pady=8)
+        ttk.Button(bar, text='Run', command=self.go).pack(side='left')
+        ttk.Button(bar, text='Save PRG as...', command=self.save).pack(side='left', padx=6)
+        ttk.Button(bar, text='Close', command=w.destroy).pack(side='right')
+
+    def _selected(self):
+        sel = self.tv.selection()
+        if not sel:
+            return None
+        e = self.entries[int(sel[0])]
+        if e['type'] != 'PRG':
+            messagebox.showinfo(APP, 'Only PRG files can be run.', parent=self.win)
+            return None
+        try:
+            return e, self.disk.read_file(e)
+        except ValueError as ex:
+            messagebox.showerror(APP, f'Could not read "{e["name"]}": {ex}', parent=self.win)
+            return None
+
+    def go(self):
+        r = self._selected()
+        if r:
+            e, data = r
+            self.win.destroy()
+            self.tab.run_prg(data, f'{self.label}: {e["name"]}')
+
+    def save(self):
+        r = self._selected()
+        if r:
+            e, data = r
+            path = filedialog.asksaveasfilename(parent=self.win, defaultextension='.prg',
+                                                initialfile=e['name'].lower().replace('/', '_') + '.prg')
+            if path:
+                with open(path, 'wb') as f:
+                    f.write(data)

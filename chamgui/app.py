@@ -12,7 +12,7 @@ import time
 import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
-from . import device, library
+from . import c64tab, device, library
 from .device import SLOT_SIZE, FLASH_SIZE, CONFIG_OFFSET, ChacoError, chaco
 from .store import Store, sha256
 
@@ -43,6 +43,7 @@ class App:
         self.slots = [None] * 16          # coreinfo per slot (None = empty/unknown)
         self.slots_read = False
         self.info = None
+        self.dnd = tkinterdnd2
         root.title(APP)
         root.geometry('1060x660')
         root.minsize(820, 520)
@@ -78,6 +79,7 @@ class App:
 
         self._build_slots()
         self._build_library()
+        self.c64 = c64tab.C64Tab(self, self.nb)
         self._build_backups()
         self._build_device()
         self._build_history()
@@ -460,11 +462,14 @@ class App:
     def history(self, action, ok=True, **detail):
         self.store.log(action, ok, **detail)
 
-    def run(self, name, fn, done=None, failed=None, quiet=False):
-        if not quiet and self.dev.user_busy():
+    def run(self, name, fn, done=None, failed=None, quiet=False, light=False):
+        """Long jobs are refused while anything else runs; light ones (quick C64 reads
+        and writes) wait in the queue unless a long job is running."""
+        busy = self.dev.heavy_busy() if light else self.dev.user_busy()
+        if not quiet and busy:
             messagebox.showinfo(APP, 'Busy with another operation; try again when it has finished.')
             return
-        self.dev.submit(name, fn, done, failed, quiet)
+        self.dev.submit(name, fn, done, failed, quiet, light)
 
     def _pump(self):
         try:
