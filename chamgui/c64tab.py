@@ -481,7 +481,7 @@ class C64Tab:
         if end > 0x10000:
             messagebox.showerror(APP, f'{label}: loads at ${load:04X} and runs past $FFFF.')
             return
-        if load == 0x0801:
+        if load in (0x0801, 0x1C01):
             cmd = 'RUN'
             sysaddr = c64.basic_start_line(prg[2:], load)
             what = 'BASIC program' + (f' (starts with SYS {sysaddr})' if sysaddr else '')
@@ -512,23 +512,41 @@ class C64Tab:
                 ch.start_core(slot)
                 self.app.dev.last_started = slot
                 time.sleep(1.5)
-                if not c64.wait_ready(ch, 15):
-                    raise ChacoError(f'slot {slot} did not reach the READY prompt with C64 RAM visible over USB. '
-                                     'Is it a C64 core with USB memory access, and is the SD card in?')
-            else:
-                if not c64.c64_ram_visible(ch):
-                    raise ChacoError('C64 RAM is not visible over USB: is a C64 core running? ' + self.OEM_HINT)
+                mode = c64.wait_ready_any(ch, 20)
+                if not mode:
+                    raise ChacoError(f'slot {slot} did not reach the READY prompt with its RAM visible over USB. '
+                                     'Is it a C64 or C128 core with USB memory access, and is the SD card in?')
+            elif c64.c64_ram_visible(ch):
+                mode = 'c64'
                 if not c64.at_ready(ch):
                     raise ChacoError('The C64 is not waiting at the READY prompt. Tick "Reset the C64 '
                                      'before running", or get it to READY first.')
-            ld, en = c64.load_prg(ch, prg, lambda d: p(d, len(prg) - 2, f'Writing {label}'))
+            elif c64.c128_mode(ch):
+                mode = 'c128'
+                if not c64.c128_at_ready(ch):
+                    raise ChacoError('The C128 is not waiting at the READY prompt (after a reset it first '
+                                     'tries to boot from disk). Wait for READY, or tick "Reset the C64 before running".')
+            else:
+                raise ChacoError('C64 RAM is not visible over USB: is a C64 core running? ' + self.OEM_HINT)
+            if mode == 'c128':
+                # C128 mode: the core's own PRG loader sets the BASIC 7 pointers
+                if not c64.download_present(ch):
+                    raise ChacoError('C128 mode needs the C128 core built with the USB download port.')
+                st = c64.send_file(ch, c64.FILE_PRG, prg, lambda d: p(d, len(prg), f'Sending {label}'))
+                if st['count'] != len(prg):
+                    raise ChacoError(f"the core received {st['count']} of {len(prg)} bytes")
+                time.sleep(0.3)
+                ld, en = load, end
+            else:
+                ld, en = c64.load_prg(ch, prg, lambda d: p(d, len(prg) - 2, f'Writing {label}'))
             if cmd:
-                c64.type_keys(ch, cmd + '\r')
-            return ld, en
+                c64.type_keys(ch, cmd + '\r', c128=mode == 'c128')
+            return ld, en, mode
 
         def done(res):
-            ld, en = res
+            ld, en, mode = res
             self.app.say(f'{label}: {what}, ${ld:04X}-${en - 1:04X} written'
+                         + (' in C128 mode' if mode == 'c128' else '')
                          + (f', typed {cmd}.' if cmd else ' (not started).'))
             self.app.history('run prg', name=label, load=f'${ld:04X}', end=f'${en:04X}', command=cmd, slot=slot)
             self.app._fill_slots()
@@ -537,9 +555,40 @@ class C64Tab:
     # ---------------------------------------------------------------- cartridges ---
     def open_crt(self):
         path = filedialog.askopenfilename(title='Insert a cartridge',
-                                          filetypes=[('C64 cartridges', '*.crt'), ('All files', '*.*')])
-        if path:
+                                          filetypes=[('C64 and C128 cartridges', '*.crt'),
+                                                     ('C128 internal function ROM', '*.bin *.rom'),
+                                                     ('All files', '*.*')])
+        if not path:
+            return
+        if path.lower().endswith(('.bin', '.rom')):
+            self.load_function_rom(path)
+        else:
             self.open_file(path)
+
+    def _slot_name(self):
+        slot = self.app.dev.last_started
+        info = self.app.slots[slot] if slot is not None and self.app.slots[slot] else None
+        return info['name'].lower() if info else ''
+
+    def load_function_rom(self, path):
+        data = open(path, 'rb').read()
+        label = os.path.basename(path)
+        if len(data) > 0x8000:
+            messagebox.showerror(APP, f'{label} is {len(data)} bytes; an internal function ROM is at most 32 KB.')
+            return
+        if not messagebox.askyesno(APP, f'Load {label} ({len(data) // 1024} KB) as the C128 internal function '
+                                        'ROM? Only the C128 core has one; the C128 restarts.'):
+            return
+
+        def job(ch, p):
+            if not c64.download_present(ch):
+                raise ChacoError('this core cannot load files over USB.')
+            st = c64.send_file(ch, c64.FILE_IFR, data, lambda d: p(d, len(data), f'Sending {label}'))
+            if st['count'] != len(data):
+                raise ChacoError(f"the core received {st['count']} of {len(data)} bytes")
+            return st
+        self.run(f'Loading {label}', job, light=False,
+                 done=lambda st: self.app.say(f'{label}: internal function ROM loaded, the C128 restarted.'))
 
     def insert_crt(self, data, label):
         try:
@@ -547,9 +596,19 @@ class C64Tab:
         except ValueError as e:
             messagebox.showerror(APP, f'{label}: {e}')
             return
-        hw = info['hw_name'] or f"type {info['hw']} (not supported by the C64 port core)"
+        if info['c128'] and info['hw'] == 4:
+            try:
+                data = c64.fix_md128_banks(data)
+            except ValueError as e:
+                messagebox.showerror(APP, f'{label}: {e}')
+                return
+        hw = info['hw_name'] or f"type {info['hw']} (unknown to ChamGUI)"
         if info['hw_name'] is None and not messagebox.askyesno(
                 APP, f"{label} is hardware {hw}. The core will probably not run it.\n\nSend it anyway?"):
+            return
+        if info['c128'] and '128' not in self._slot_name() and not messagebox.askyesno(
+                APP, f'{label} is a C128 cartridge (external function ROM). Only the C128 core can use it, '
+                     'and the running core does not look like the C128 core.\n\nSend it anyway?'):
             return
 
         def job(ch, p):
@@ -593,10 +652,11 @@ class C64Tab:
             ch.start_core(slot)
             self.app.dev.last_started = slot
             time.sleep(1.5)
-            return c64.wait_ready(ch, 15)
+            return c64.wait_ready_any(ch, 20)
         self.run('Resetting the C64', job,
-                 done=lambda ok: self.app.say(f'Slot {slot} restarted' + (', READY.' if ok else
-                                              '; no READY prompt seen over USB.')))
+                 done=lambda mode: self.app.say(f'Slot {slot} restarted' + (
+                     ', READY in C128 mode.' if mode == 'c128' else ', READY.' if mode else
+                     '; no READY prompt seen over USB.')))
 
     def check(self):
         def job(ch, p):

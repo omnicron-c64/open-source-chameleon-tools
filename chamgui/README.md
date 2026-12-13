@@ -51,13 +51,26 @@ cart core and the OEM core)
   them, and `RUN` (BASIC at `$0801`) or `SYS <address>` is typed into the
   keyboard buffer. By default the core is restarted first and ChamGUI waits
   for the READY prompt.
-- Cartridges (C64 port core built with the USB download port, see below):
-  Insert cartridge sends a `.crt` file (or drop it on the tab) and the C64
-  restarts with it; Remove cartridge detaches it, as the OSD item does.
-  ChamGUI checks the file first and shows its name, hardware type and size.
-  The Memory, Disassembly and Monitor views show the cartridge ROM where it is
-  mapped in (from its first banks; the bank a banked cartridge has selected
-  is not known).
+- Cartridges (cores built with the USB download port, see below: the C64
+  port, the Kawari cart core and the C128 cart core): Insert cartridge sends a
+  `.crt` file (or drop it on the tab) and the machine restarts with it; Remove
+  cartridge detaches it, as the OSD item does. ChamGUI checks the file first
+  and shows its name, hardware type and size. The Memory, Disassembly and
+  Monitor views show the cartridge ROM where it is mapped in, from the banks
+  the cartridge has selected right now.
+- C128 cart core: a C64 `.crt` restarts the C128 in C64 mode (the C128 KERNAL
+  sees the cartridge lines at reset, as on a real C128); a C128 `.crt`
+  ("C128 CARTRIDGE", an external function ROM: type 0, or type 4 Magic Desk
+  128 with up to 64 16K banks selected at `$DE00`; ChamGUI numbers its chips
+  in file order, as VICE reads them) and an internal function ROM
+  (`.bin`, Insert cartridge) are found by the C128 KERNAL in C128 mode. Run
+  PRG works in both modes: in C64 mode as on the other cores, in C128 mode
+  through the core's own PRG loader (which sets the BASIC 7 pointers) with
+  `RUN` or `SYS` typed into the C128 keyboard buffer (`$034A`). After a reset
+  the C128 first tries to boot from disk, so ChamGUI waits until the screen
+  editor is waiting for a key before it types. The memory
+  views show C128 RAM bank 0; bank 1 is at `0x010000`, and the ROM overlay
+  is C64-only.
 - Screen: the 40x25 text screen from RAM (screen page from `$0288`, or any
   address), upper or lower case, reverse characters; no colours (colour RAM
   is I/O). Optional refresh every second.
@@ -181,28 +194,36 @@ Registers in the USB debug window (`0x40000000 +`):
 
 ## USB file download in the core
 
-The same core branch lets USB feed a file to the core's own file loader, the
-one the OSD uses, so a `.crt` is parsed and banked exactly as when it is
-loaded from the SD card. While a download is open it replaces the OSD loader's
-signals; a CRT download holds the C64 in reset, and closing it attaches the
-cartridge and restarts the C64.
+The C64 port and Kawari cart core (branch `monitor`) and the C128 cart core
+(branch `usb-download` of the C128 core's tree) let USB feed a file to the
+core's own file loader, the one the OSD uses, so a `.crt` is parsed and
+banked exactly as when it is loaded from the SD card. While a download is open
+it replaces the OSD loader's signals; a CRT download holds the machine in
+reset, and closing it attaches the cartridge and restarts it.
+
+The registers are at `$8A0` in the USB debug window. The C64 port and Kawari
+decode only the low byte, so they also answer at `$A0`; the C128 core uses
+`$80-$FF` for its Z80 I/O log and needs the `$8A0` address.
 
 | Offset | Write | Read |
 | --- | --- | --- |
-| `$A0` | open a download with this file index (2 = CRT, `$42` = PRG, `$C2` = REU) | bit 0 open, bit 1 cartridge attached |
-| `$A1` | close the download | file index |
-| `$A2` | detach the cartridge | |
-| `$A4-$A6` | | bytes received |
-| `$AE/$AF` | | `$44` ('D'), version (1) |
+| `$8A0` | open a download with this file index (2 = CRT, 6 = C128 internal function ROM, `$42` = PRG, `$C2` = REU) | bit 0 open, bit 1 cartridge attached |
+| `$8A1` | close the download | file index |
+| `$8A2` | detach the cartridge | |
+| `$8A4-$8A6` | | bytes received |
+| `$8A8/$8A9` | | live ROML 8K block: SDRAM address >> 13 (version 2) |
+| `$8AA/$8AB` | | live ROMH 8K block |
+| `$8AC` | | C128 core: bit 0 = the cartridge is a C128 cartridge |
+| `$8AE/$8AF` | | `$44` ('D'), version (2) |
 | `$1000-$1FFF` | the file's bytes, in order (address ignored) | |
 
 C64 RAM reads over USB wait while a download is open. A 16 KB cartridge takes
-about a second. ChamGUI uses only the CRT index; the others are the core's
-existing PRG and REU loaders.
+about a second. ChamGUI uses the CRT index, the function ROM index and, in
+C128 mode, the PRG index.
 
-On the Chameleon V1 (EP3C25) the C64 port with the monitor (version 2) and
-the download port uses 23,860 of 24,624 logic elements, and the Kawari cart
-core with the monitor 24,272.
+On the Chameleon V1 (EP3C25), with the monitor (version 2) and download port
+version 2, the C64 port uses 23,872 of 24,624 logic elements, the Kawari cart
+core 24,343, and the C128 cart core (download port only) 24,145.
 
 ## How slots are identified
 
@@ -263,9 +284,16 @@ and the Kawari cart core (on a real C64): write, read and access watches on a
 test loop with the right instruction, data and stop address, a write watch on
 an address that is only read not stopping, an exec breakpoint, a read watch
 on CIA 1's `$DC0D` stopping in the KERNAL IRQ handler, and a write watch set
-from the Monitor tab.
+from the Monitor tab; download port version 2 on the C64 port and the Kawari
+cart core: the Magic Desk cartridge stopped by a breakpoint while bank 1 was
+selected, with the live ROML bank and the memory view showing bank 1, then
+bank 0 again when running; on the C128 cart core: a BASIC 7 program loaded
+with the core's PRG loader and RUN typed in C128 mode, a C64 cartridge
+starting in C64 mode (live banks shown) and its removal back to C128 mode,
+a C128 cartridge (`C128 CARTRIDGE` header) and an internal function ROM
+each started by the KERNAL's function ROM scan, and a four-bank Magic Desk
+128 cartridge reading a marker from each of its banks.
 
 ## Planned
 
-1. Cartridges over USB for the Kawari and C128 cores (the same download
-   port in each), and showing the bank a banked cartridge has selected.
+1. A monitor for the C128 cart core (its 8502 and, perhaps, the Z80).

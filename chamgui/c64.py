@@ -169,16 +169,19 @@ def read_as_cpu(ch, addr, n):
     note = f'$01=${port:02X}' + ('; I/O area shows RAM' if io else '')
     if addr + n > 0x8000 and ch.read_mem(DOWNLOAD + 0x0E, 1)[0] == 0x44:
         cart = ch.read_mem(DEBUG_WINDOW + 3, 1)[0]      # bit 7 attached, 6 EXROM, 5 GAME (low = active)
+        dl = download_state(ch)
+        roml = dl.get('roml', CRT_MEMORY)
+        romh = dl.get('romh', CRT_MEMORY + 0x2000)
         if cart & 0x80:
             exrom, game = cart & 0x40, cart & 0x20
             ultimax = exrom and not game
             areas = []
             if not exrom or ultimax:
-                areas.append((0x8000, 0xA000, CRT_MEMORY, ultimax or (hiram and loram)))
+                areas.append((0x8000, 0xA000, roml, ultimax or (hiram and loram)))
             if not exrom and not game:
-                areas.append((0xA000, 0xC000, CRT_MEMORY + 0x2000, hiram))
+                areas.append((0xA000, 0xC000, romh, hiram))
             if ultimax:
-                areas.append((0xE000, 0x10000, CRT_MEMORY + 0x2000, True))
+                areas.append((0xE000, 0x10000, romh, True))
             hit = False
             for lo, hi, img, on in areas:
                 a, b = max(addr, lo), min(addr + n, hi)
@@ -186,7 +189,8 @@ def read_as_cpu(ch, addr, n):
                     data[a - addr:b - addr] = ch.read_mem(img + a - lo, b - a)
                     hit = True
             if hit:
-                note += '; cartridge ROM shown from its first banks (the live bank is not known)'
+                note += (f"; cartridge ROM: ROML ${roml:06X}, ROMH ${romh:06X} in SDRAM (live banks)"
+                         if 'roml' in dl else '; cartridge ROM shown from its first banks')
     return bytes(data), note
 
 
@@ -214,13 +218,47 @@ def wait_ready(ch, timeout=10.0):
     return False
 
 
-def type_keys(ch, text):
-    """Put up to 10 characters into the KERNAL keyboard buffer."""
+def type_keys(ch, text, c128=False):
+    """Put up to 10 characters into the KERNAL keyboard buffer (C128 mode: $034A, count $D0)."""
     b = text.encode('ascii')
     if len(b) > 10:
         raise ValueError('the keyboard buffer holds 10 characters')
-    ch.write_mem(0x0277, b)
-    ch.write_mem(0x00C6, bytes([len(b)]))
+    ch.write_mem(0x034A if c128 else 0x0277, b)
+    ch.write_mem(0x00D0 if c128 else 0x00C6, bytes([len(b)]))
+
+
+def c128_mode(ch):
+    """C128 core in C128 mode: the C128 KERNAL's IRQ vector ($FA65) is in RAM at $0314."""
+    return ch.read_mem(0x0314, 2) == b'\x65\xfa'
+
+
+C128_READY_LOOP = range(0xC25E, 0xC264)                          # C128 screen editor waits for a key
+
+
+def c128_at_ready(ch):
+    """C128 mode at READY: the CPU sits in the screen editor's key loop with the buffer
+    empty (after a reset the C128 first tries to autoboot from disk, which takes a while)."""
+    if not c128_mode(ch) or ch.read_mem(0x00D0, 1)[0]:
+        return False
+    pcs, port = cpu_samples(ch)
+    if not pcs:
+        return True
+    return sum(pc in C128_READY_LOOP for pc in pcs) * 2 >= len(pcs)
+
+
+def wait_ready_any(ch, timeout=20.0):
+    """Wait for READY after a start: 'c64' or 'c128' (C128 core in C128 mode)."""
+    end = time.time() + timeout
+    while time.time() < end:
+        try:
+            if c64_ram_visible(ch) and at_ready(ch):
+                return 'c64'
+            if c128_at_ready(ch):
+                return 'c128'
+        except Exception:      # noqa: BLE001 - core still starting
+            pass
+        time.sleep(0.3)
+    return None
 
 
 def basic_start_line(prg_body, load):
@@ -405,15 +443,21 @@ def flags(p):
 
 
 # ============================================================ USB file download ===
-# Cores built with the USB download port (C64 port, branch "monitor") feed a file
-# through the same path as the OSD file loader:
-#   write $A0 = file index (2 = CRT, $42 = PRG, $C2 = REU) opens a download,
-#   writes anywhere in $1000-$1FFF are the file's bytes in order, write $A1 closes it,
-#   write $A2 detaches the cartridge. Read $A0: bit 0 open, bit 1 cartridge attached;
-#   $A4-$A6 bytes received; $AE/$AF = 'D', version.
-DOWNLOAD = DEBUG_WINDOW + 0xA0
+# Cores built with the USB download port (branch "monitor" of the C64 port and the
+# Kawari cart core, branch "usb-download" of the C128 core) feed a file through the
+# same path as the OSD file loader. Registers at $8A0 (the C64 port and Kawari
+# also answer at $A0; the C128 core uses $80-$FF for its Z80 log):
+#   write $8A0 = file index (2 = CRT, 6 = C128 internal function ROM, $42 = PRG)
+#   opens a download, writes anywhere in $1000-$1FFF are the file's bytes in order,
+#   write $8A1 closes it, write $8A2 detaches the cartridge. Read $8A0: bit 0 open,
+#   bit 1 cartridge attached; $8A4-$8A6 bytes received; version 2: $8A8/$8A9 and
+#   $8AA/$8AB = the live ROML / ROMH 8K block in SDRAM (address >> 13);
+#   $8AE/$8AF = 'D', version.
+DOWNLOAD = DEBUG_WINDOW + 0x8A0
 DOWNLOAD_DATA = DEBUG_WINDOW + 0x1000
 FILE_CRT = 0x02
+FILE_IFR = 0x06
+FILE_PRG = 0x42
 
 CRT_TYPES = {
     0: 'Normal cartridge', 1: 'Action Replay', 3: 'Final Cartridge III', 4: 'Simons BASIC',
@@ -424,10 +468,31 @@ CRT_TYPES = {
     54: 'RGCD', 57: 'RGCD (Hucky)', 79: 'Magic Desk 2'}
 
 
+C128_CRT_TYPES = {0: 'C128 function ROM', 4: 'Magic Desk 128'}   # VICE C128 CRT ids the C128 core knows
+
+
+def fix_md128_banks(data):
+    """Magic Desk 128 .crt: VICE reads its 16K CHIP packets in order and ignores their bank
+    numbers, while the C128 core's loader files each chip under its bank number. Number
+    the chips 0, 1, 2... so both agree. Returns the (possibly changed) file."""
+    out, pos, n = bytearray(data), 0x40, 0
+    while pos + 16 <= len(out) and out[pos:pos + 4] == b'CHIP':
+        if int.from_bytes(out[pos + 12:pos + 14], 'big') != 0x8000 or \
+                int.from_bytes(out[pos + 14:pos + 16], 'big') != 0x4000:
+            raise ValueError('a Magic Desk 128 cartridge has 16K chips at $8000 only')
+        out[pos + 10:pos + 12] = n.to_bytes(2, 'big')
+        n += 1
+        pos += int.from_bytes(out[pos + 4:pos + 8], 'big')
+    if n > 64:
+        raise ValueError(f'{n} banks; Magic Desk 128 has at most 64')
+    return bytes(out)
+
+
 def parse_crt(data):
     """Check a .crt file and describe it: name, hardware type, EXROM/GAME and its CHIP packets."""
-    if len(data) < 0x40 or data[:16] != b'C64 CARTRIDGE   ':
-        raise ValueError('not a C64 .crt file (no "C64 CARTRIDGE" signature)')
+    if len(data) < 0x40 or data[:16] not in (b'C64 CARTRIDGE   ', b'C128 CARTRIDGE  '):
+        raise ValueError('not a .crt file (no "C64 CARTRIDGE" or "C128 CARTRIDGE" signature)')
+    c128 = data[:4] == b'C128'
     hlen = int.from_bytes(data[0x10:0x14], 'big')
     hw = int.from_bytes(data[0x16:0x18], 'big')
     name = data[0x20:0x40].split(b'\0')[0].decode('latin-1').strip()
@@ -447,7 +512,8 @@ def parse_crt(data):
         raise ValueError('the .crt file has no CHIP packets')
     if hlen != 0x40:
         raise ValueError(f'header length {hlen:#x}; the core expects 0x40')
-    return {'name': name or '(no name)', 'hw': hw, 'hw_name': CRT_TYPES.get(hw),
+    hw_name = C128_CRT_TYPES.get(hw) if c128 else CRT_TYPES.get(hw)
+    return {'name': name or '(no name)', 'hw': hw, 'hw_name': hw_name, 'c128': c128,
             'exrom': data[0x18], 'game': data[0x19], 'chips': chips,
             'rom': sum(c['size'] for c in chips)}
 
@@ -457,9 +523,13 @@ def download_present(ch):
 
 
 def download_state(ch):
-    d = ch.read_mem(DOWNLOAD, 8)
-    return {'open': bool(d[0] & 1), 'cart': bool(d[0] & 2), 'index': d[1],
-            'count': d[4] | d[5] << 8 | d[6] << 16}
+    d = ch.read_mem(DOWNLOAD, 16)
+    st = {'open': bool(d[0] & 1), 'cart': bool(d[0] & 2), 'index': d[1],
+          'count': d[4] | d[5] << 8 | d[6] << 16, 'version': d[15]}
+    if d[15] >= 2:
+        st['roml'] = (d[8] | d[9] << 8) << 13       # SDRAM address of the live ROML / ROMH bank
+        st['romh'] = (d[10] | d[11] << 8) << 13
+    return st
 
 
 def send_file(ch, index, data, progress=None):
