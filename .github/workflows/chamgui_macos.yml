@@ -1,0 +1,57 @@
+name: ChamGUI macOS build
+
+# Builds ChamGUI.app for Intel and Apple Silicon Macs.
+# Run it by hand from the Actions tab (or `gh workflow run chamgui_macos.yml`).
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15-intel
+            arch: x86_64
+          - runner: macos-15
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Check Python and tkinter
+        run: |
+          python -c "import platform, sys, tkinter; print(sys.version, platform.machine(), 'Tk', tkinter.TkVersion)"
+          test "$(python -c 'import platform; print(platform.machine())')" = "${{ matrix.arch }}"
+
+      - name: Build
+        env:
+          CHAMGUI_TARGET_ARCH: ${{ matrix.arch }}
+        run: |
+          python -m pip install --upgrade pip pyinstaller hidapi
+          python -m pip install tkinterdnd2 || echo "tkinterdnd2 not available: no drag and drop"
+          pyinstaller --clean --noconfirm chamgui/chamgui.spec
+
+      - name: Check the binary
+        run: |
+          exe=dist/ChamGUI.app/Contents/MacOS/ChamGUI
+          file "$exe"
+          test "$(lipo -archs "$exe")" = "${{ matrix.arch }}"
+          "$exe" --selftest
+
+      - name: Package
+        run: |
+          zip=ChamGUI-macos-${{ matrix.arch }}.zip
+          ditto -c -k --sequesterRsrc --keepParent dist/ChamGUI.app "$zip"
+          ls -l "$zip"
+          shasum -a 256 "$zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ChamGUI-macos-${{ matrix.arch }}
+          path: ChamGUI-macos-${{ matrix.arch }}.zip
+          if-no-files-found: error

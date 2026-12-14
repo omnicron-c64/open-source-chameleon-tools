@@ -12,6 +12,23 @@ python -m chamgui                  (run from the repository folder)
 Optional: `python -m pip install tkinterdnd2` turns on dropping an `.rbf`
 file onto a slot. Without it, use the buttons.
 
+**Ready-made programs** are on the [releases page](https://github.com/omnicron-c64/open-source-chameleon-tools/releases):
+`ChamGUI.exe` (Windows), `ChamGUI-macos-x86_64.zip` / `ChamGUI-macos-arm64.zip`
+(Intel / Apple Silicon Macs; unsigned, so the first time right-click the app
+and choose Open) and `build_linux.sh`. To build them yourself:
+
+```text
+powershell -ExecutionPolicy Bypass -File chamgui\build_windows.ps1   -> dist\ChamGUI.exe
+sh chamgui/build_linux.sh                                            -> dist/chamgui
+sh chamgui/build_linux.sh --run     start ChamGUI from source (no build)
+sh chamgui/build_linux.sh --udev    let ChamGUI use the Chameleon without root
+```
+
+The macOS apps come from `.github/workflows/chamgui_macos.yml` (run by hand
+on GitHub). All three use `chamgui/chamgui.spec` (PyInstaller); the scripts
+keep PyInstaller and hidapi in a private `.venv-chamgui`. `run_chamgui.py
+--selftest` checks a build without opening a window.
+
 Close ChaCo, `chacocmd`, ChamModem and other USB tools first: only one
 program can use the Chameleon's USB connection at a time.
 

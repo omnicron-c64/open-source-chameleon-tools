@@ -1,3 +1,6 @@
 __pycache__/
 *.pyc
 *.bb
+build/
+dist/
+.venv-chamgui/
