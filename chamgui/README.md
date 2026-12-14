@@ -425,8 +425,7 @@ PSID tunes (Commando, Lazy Jones, Sky Shark, Bodyslam, Ark Pandora, Licence to
 Kill, Split Personalities, Ghouls 'n' Ghosts, Gazza 2, Enduro Racer, Lazer-Force)
 played back to back, each at its rate and stopped to READY; the RSIDs Better
 Late Than Never, Antics Chip War and Great Giana Sisters; the BASIC RSID
-Telengard; and the SID tab (restart, songs, auto-advance, Stop). Not yet
-tested: Save to SD card.
+Telengard; and the SID tab (restart, songs, auto-advance, Stop).
 
 Assembly64 Run on the hardware (search, pick the file, Run): the C64 PRG
 1nvader and the cartridge Shelter, as Magic Desk and as EasyFlash, start on
@@ -439,7 +438,9 @@ mode. The only C128 cartridge on Assembly64, C128 Device Manager 1.99 (a
 but crashes the C128, also with the type set to 0. Disk images from Assembly64
 on the C64 port core: the single-file game Memory 64 (Blazon) runs from its
 `.d64`; Shelter's `.d64` LOADER starts and then waits for its STORY file from
-the drive, as expected with no image mounted.
+the drive, as expected with no image mounted. Save to SD card from Assembly64 (core0 menu core
+v0.3, slot 2): a `.crt`, a `.d64` and a `.sid` written into a new folder read
+back identical.
 
 ## Planned
 
