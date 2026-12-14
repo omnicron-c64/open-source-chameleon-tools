@@ -10,7 +10,8 @@ flash erase/write order, the 0xFF-run skipping "RLE", slot layout built by
 Needs the 'hidapi' Python package (pip install hidapi). No driver install on
 Windows: the Chameleon is a plain HID device.
 
-Run "chaco.py -h" for the command list. Commands that only read never touch
+Run "chaco.py -h" for the command list. "chaco.py sd ..." reads and writes
+SD card files while the core0 menu core runs. Commands that only read never touch
 flash; flash commands reset the FPGA (the running core stops) and refuse to
 run while an SD card is detected, like chacocmd.
 """
@@ -429,6 +430,243 @@ def confirm(args, what):
         raise ChacoError(f'{what}: this changes flash. Re-run with --yes to proceed.')
 
 
+# --- core0 menu core: SD card files through the mailbox ------------------------
+# Protocol (core0 firmware usbfs.h): the mailbox is core memory 0x000-0xFFF.
+#   000 signature "CORE0 v..", 010 protocol version, 014 data offset, 018 data size
+#   040 command sequence (written last), 041 command, 044/048/04C arg0-2
+#   050 reply sequence, 051 status, 054/058/05C res0-2, 060 file time stamp (FAT),
+#   100 path 1, 200 path 2
+FRESULT_NAMES = ['ok', 'disk error', 'internal error', 'not ready', 'no such file', 'no such path',
+                 'invalid name', 'access denied (exists, read-only or not empty)', 'already exists',
+                 'invalid object', 'write protected', 'invalid drive', 'not mounted', 'no filesystem',
+                 'mkfs aborted', 'timeout', 'locked', 'out of memory', 'too many open files',
+                 'invalid parameter']
+SD_ATTR_DIR = 0x10
+
+
+class Core0FS:
+    """SD card access through the core0 menu core (slot running core0 v0.3 or later)."""
+    PING, DIR, READ, WRITE, DELETE, MKDIR, RENAME, STAT, DF, MOUNT = range(1, 11)
+
+    def __init__(self, ch):
+        self.ch = ch
+        head = ch.read_mem(0, 0x1C)
+        if not head.startswith(b'CORE0'):
+            raise ChacoError('the running core is not the core0 menu (no CORE0 signature in the mailbox)')
+        self.version = head[:16].split(b'\0')[0].decode('latin-1')
+        proto = int.from_bytes(head[0x10:0x14], 'little')
+        if proto != 1:
+            raise ChacoError(f'{self.version}: no SD file protocol (version {proto}); core0 v0.3 or later needed')
+        self.data_off = int.from_bytes(head[0x14:0x18], 'little')
+        self.data_size = int.from_bytes(head[0x18:0x1C], 'little')
+        t = time.localtime()       # time stamp for files the core writes (it has no clock)
+        fat = ((max(t.tm_year, 1980) - 1980) << 25 | t.tm_mon << 21 | t.tm_mday << 16
+               | t.tm_hour << 11 | t.tm_min << 5 | t.tm_sec // 2)
+        ch.write_mem(0x60, fat.to_bytes(4, 'little'))
+
+    @staticmethod
+    def norm(path):
+        path = path.replace('\\', '/')
+        return '/' + path.strip('/') if path.strip('/') else '/'
+
+    def cmd(self, op, p1=None, p2=None, a0=0, a1=0, a2=0, data=None, timeout=60.0, check=True):
+        ch = self.ch
+        if p1 is not None:
+            ch.write_mem(0x100, p1.encode('cp437') + b'\0')
+        if p2 is not None:
+            ch.write_mem(0x200, p2.encode('cp437') + b'\0')
+        if data:
+            ch.write_mem(self.data_off, data)
+        ch.write_mem(0x41, bytes([op, 0, 0]) + a0.to_bytes(4, 'little') + a1.to_bytes(4, 'little')
+                     + a2.to_bytes(4, 'little'))
+        seq = (ch.read_mem(0x40, 1)[0] + 1) & 0xFF
+        ch.write_mem(0x40, bytes([seq]))
+        end = time.time() + timeout
+        while True:
+            r = ch.read_mem(0x50, 16)
+            if r[0] == seq:
+                break
+            if time.time() > end:
+                raise ChacoError('core0 did not answer (menu busy or core changed?)')
+            time.sleep(0.01)
+        st = r[1]
+        res = [int.from_bytes(r[4 + 4 * i:8 + 4 * i], 'little') for i in range(3)]
+        if check and st:
+            raise ChacoError(f'{p1 or "SD"}: {self.errname(st)}')
+        return st, res
+
+    @staticmethod
+    def errname(st):
+        if st == 0xFD:
+            return 'no SD card (or it cannot be mounted)'
+        if st == 0xFE:
+            return 'command not supported by this core0 version'
+        return FRESULT_NAMES[st] if st < len(FRESULT_NAMES) else f'error {st}'
+
+    def stat(self, path):
+        """(size, attr, date, time) or None when missing."""
+        path = self.norm(path)
+        if path == '/':
+            return (0, SD_ATTR_DIR, 0, 0)
+        st, res = self.cmd(self.STAT, path, check=False)
+        if st in (4, 5):
+            return None
+        if st:
+            raise ChacoError(f'{path}: {self.errname(st)}')
+        return res[0], res[1], res[2] >> 16, res[2] & 0xFFFF
+
+    def listdir(self, path):
+        """List of (name, size, attr, fdate, ftime)."""
+        path = self.norm(path)
+        out, first = [], 0
+        while True:
+            st, (n, more, _) = self.cmd(self.DIR, path, a0=first)
+            raw = self.ch.read_mem(self.data_off, self.data_size) if n else b''
+            pos = 0
+            for _ in range(n):
+                size = int.from_bytes(raw[pos:pos + 4], 'little')
+                fdate = int.from_bytes(raw[pos + 4:pos + 6], 'little')
+                ftime = int.from_bytes(raw[pos + 6:pos + 8], 'little')
+                attr = raw[pos + 8]
+                end = raw.index(b'\0', pos + 9)
+                out.append((raw[pos + 9:end].decode('cp437'), size, attr, fdate, ftime))
+                pos = end + 1
+            first += n
+            if not more:
+                return out
+
+    def read_file(self, path, progress=None):
+        path = self.norm(path)
+        data = bytearray()
+        while True:
+            st, (got, size, _) = self.cmd(self.READ, path, a0=len(data), a1=self.data_size)
+            if got:
+                data += self.ch.read_mem(self.data_off, got)
+            if progress:
+                progress(len(data))
+            if not got or len(data) >= size:
+                return bytes(data)
+
+    def write_file(self, path, data, progress=None):
+        path = self.norm(path)
+        off = 0
+        while True:
+            chunk = data[off:off + self.data_size]
+            last = off + len(chunk) >= len(data)
+            st, (put, _, _) = self.cmd(self.WRITE, path, a0=off, a1=len(chunk),
+                                       a2=(1 if off == 0 else 0) | (2 if last else 0), data=chunk)
+            off += put
+            if progress:
+                progress(off)
+            if last:
+                return
+
+    def remove(self, path, recursive=False):
+        path = self.norm(path)
+        if recursive:
+            s = self.stat(path)
+            if s and s[1] & SD_ATTR_DIR:
+                for name, _, attr, _, _ in self.listdir(path):
+                    self.remove(path.rstrip('/') + '/' + name, True)
+        self.cmd(self.DELETE, path)
+
+    def mkdir(self, path, exist_ok=False):
+        path = self.norm(path)
+        st, _ = self.cmd(self.MKDIR, path, check=False)
+        if st == 8 and exist_ok:
+            return
+        if st:
+            raise ChacoError(f'{path}: {self.errname(st)}')
+
+
+def sd_fmt_date(fdate, ftime):
+    if not fdate:
+        return '                '
+    return (f'{(fdate >> 9) + 1980:04d}-{(fdate >> 5) & 15:02d}-{fdate & 31:02d} '
+            f'{ftime >> 11:02d}:{(ftime >> 5) & 63:02d}')
+
+
+def sd_command(ch, args, prog):
+    fs = Core0FS(ch)
+    a = args.sdcmd
+    if a == 'ls':
+        path = fs.norm(args.path)
+        s = fs.stat(path)
+        if s is None:
+            raise ChacoError(f'{path}: no such file or directory')
+        if not s[1] & SD_ATTR_DIR:
+            print(f'{s[0]:>10}  {sd_fmt_date(s[2], s[3])}  {path}')
+            return
+        entries = fs.listdir(path)
+        entries.sort(key=lambda e: (not e[2] & SD_ATTR_DIR, e[0].lower()))
+        for name, size, attr, fdate, ftime in entries:
+            sz = '<DIR>' if attr & SD_ATTR_DIR else str(size)
+            print(f'{sz:>10}  {sd_fmt_date(fdate, ftime)}  {name}{"/" if attr & SD_ATTR_DIR else ""}')
+        print(f'{len(entries)} entries in {path}')
+    elif a == 'df':
+        st, (free, total, _) = fs.cmd(fs.DF, timeout=180)
+        print(f'{free} KB free of {total} KB ({free / 1024:.1f} of {total / 1024:.1f} MB)')
+    elif a == 'mkdir':
+        fs.mkdir(args.path)
+    elif a == 'rm':
+        fs.remove(args.path, args.recursive)
+    elif a == 'mv':
+        fs.cmd(fs.RENAME, fs.norm(args.old), fs.norm(args.new))
+    elif a == 'get':
+        def get_one(remote, local, size):
+            data = fs.read_file(remote, prog(f'Reading {os.path.basename(remote)}', size))
+            with open(local, 'wb') as f:
+                f.write(data)
+            log(f'{remote} -> {local} ({len(data)} bytes)')
+
+        def get_tree(remote, local):
+            os.makedirs(local, exist_ok=True)
+            for name, size, attr, _, _ in fs.listdir(remote):
+                r, l = remote.rstrip('/') + '/' + name, os.path.join(local, name)
+                get_tree(r, l) if attr & SD_ATTR_DIR else get_one(r, l, size)
+
+        remote = fs.norm(args.remote)
+        s = fs.stat(remote)
+        if s is None:
+            raise ChacoError(f'{remote}: no such file or directory')
+        local = args.local or (os.path.basename(remote.rstrip('/')) or 'sdroot')
+        if s[1] & SD_ATTR_DIR:
+            if not args.recursive:
+                raise ChacoError(f'{remote} is a directory: use -r')
+            get_tree(remote, local)
+        else:
+            if os.path.isdir(local):
+                local = os.path.join(local, os.path.basename(remote))
+            get_one(remote, local, s[0])
+    elif a == 'put':
+        def put_one(local, remote):
+            data = open(local, 'rb').read()
+            fs.write_file(remote, data, prog(f'Writing {os.path.basename(local)}', len(data)))
+            if args.verify:
+                if fs.read_file(remote) != data:
+                    raise ChacoError(f'VERIFY FAILED: {remote}')
+            log(f'{local} -> {remote} ({len(data)} bytes{", verified" if args.verify else ""})')
+
+        def put_tree(local, remote):
+            fs.mkdir(remote, exist_ok=True)
+            for name in sorted(os.listdir(local)):
+                l, r = os.path.join(local, name), remote.rstrip('/') + '/' + name
+                put_tree(l, r) if os.path.isdir(l) else put_one(l, r)
+
+        local = args.local
+        base = os.path.basename(os.path.normpath(local))
+        remote = fs.norm(args.remote or '/')
+        s = fs.stat(remote)
+        if s and s[1] & SD_ATTR_DIR:
+            remote = remote.rstrip('/') + '/' + base
+        if os.path.isdir(local):
+            if not args.recursive:
+                raise ChacoError(f'{local} is a directory: use -r')
+            put_tree(local, remote)
+        else:
+            put_one(local, remote)
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description='Turbo Chameleon 64 USB tool (chacocmd replacement).')
     p.add_argument('--debug', action='store_true', help='print every USB packet')
@@ -499,6 +737,20 @@ def main(argv=None):
                    help='pause the CPU briefly so the core scans now, then resume (also ends an earlier pause)')
     s = sp('busread', 'Kawari core: read a real C64 bus address (SID/CIA side)'); s.add_argument('addr', type=num)
     s = sp('buswrite', 'Kawari core: write a real C64 bus address'); s.add_argument('addr', type=num); s.add_argument('value', type=num)
+
+    s = sp('sd', 'core0 menu core: files on the SD card (ls, get, put, rm, mkdir, mv, df)')
+    sds = s.add_subparsers(dest='sdcmd', required=True, metavar='action')
+    t = sds.add_parser('ls', help='list a directory (default /)'); t.add_argument('path', nargs='?', default='/')
+    t = sds.add_parser('get', help='copy a file (or with -r a directory) from the SD card')
+    t.add_argument('remote'); t.add_argument('local', nargs='?'); t.add_argument('-r', '--recursive', action='store_true')
+    t = sds.add_parser('put', help='copy a file (or with -r a directory) to the SD card; remote default /')
+    t.add_argument('local'); t.add_argument('remote', nargs='?'); t.add_argument('-r', '--recursive', action='store_true')
+    t.add_argument('--verify', action='store_true', help='read each file back and compare')
+    t = sds.add_parser('rm', help='delete a file or empty directory (-r: a whole directory tree)')
+    t.add_argument('path'); t.add_argument('-r', '--recursive', action='store_true')
+    t = sds.add_parser('mkdir', help='create a directory'); t.add_argument('path')
+    t = sds.add_parser('mv', help='rename or move a file or directory'); t.add_argument('old'); t.add_argument('new')
+    sds.add_parser('df', help='free and total space (can take a while on a big card)')
 
     args = p.parse_args(argv)
     prog = lambda label, total: Progress(label, total, not args.noprogress)
@@ -677,6 +929,8 @@ def main(argv=None):
             print(f'${bus_access(ch, args.addr):02X}')
         elif c == 'buswrite':
             bus_access(ch, args.addr, args.value, write=True)
+        elif c == 'sd':
+            sd_command(ch, args, prog)
         return 0
     finally:
         ch.close()

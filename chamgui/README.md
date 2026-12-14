@@ -52,6 +52,14 @@ program can use the Chameleon's USB connection at a time.
 - "Full check" reads a whole core (about 30 seconds) to confirm the match,
   and offers to add an unknown core to the library.
 
+**SD card** (for the core0 menu core, v0.3 or later)
+- Browses the SD card through the running core0 menu: folders, sizes, dates.
+- Uploads files or whole folders (buttons, or drop them from the desktop),
+  downloads files or folders, creates folders, renames or moves, deletes
+  (folders with everything in them, after a confirmation), shows free space.
+- New files get the PC's date and time. About 13 KB/s each way (32-byte USB
+  packets). Writing flash still needs the card out.
+
 **Library** (build library and revisions)
 - Every core flashed from ChamGUI is kept, with its SHA256, the date, where it
   came from and a note. ROM data stored in the slot is kept with it.
@@ -289,6 +297,7 @@ another folder):
 | `c64tab.py` | the C64 tab (with the profiler) and the disk directory window |
 | `kawaritab.py` | the Kawari tab |
 | `consoletab.py` | the Console tab |
+| `sdtab.py` | the SD card tab (core0 menu core) |
 | `app.py` | the window |
 
 ## Tested
