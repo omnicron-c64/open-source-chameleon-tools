@@ -149,10 +149,63 @@ ROM_IMAGE = 0x0F0000       # C64 port / Kawari: BASIC at +0, KERNAL at +$2000
 CRT_MEMORY = 0x200000      # C64 port: .crt ROM banks, 8 KB each, in file order
 
 
+IFROM_MEMORY = 0x110000    # C128 core: internal function ROM, 32 KB ($8000-$FFFF)
+
+
+def c128_state(ch):
+    """C128 core: {'c64': in C64 mode, 'cr': MMU configuration ($FF00)}; None on other cores
+    (download port $8AC bit 7 = C128 core, bit 6 = C64 mode; $8AD = CR)."""
+    d = ch.read_mem(DOWNLOAD + 0x0C, 4)
+    if d[2] != 0x44 or not d[0] & 0x80:
+        return None
+    return {'c64': bool(d[0] & 0x40), 'cr': d[1]}
+
+
+def read_as_c128(ch, addr, n, cr):
+    """C128 mode: memory as the 8502 sees it under MMU configuration cr. RAM bank 1 keeps the
+    bottom 1K common (the KERNAL's $D506 setting); $FF00-$FF04 are the MMU registers."""
+    bank = (cr >> 6) & 1
+    lo_sel, hi_sel = (cr >> 2) & 3, (cr >> 4) & 3
+    dl = download_state(ch)
+    out = bytearray()
+    edges = [0x400, 0x4000, 0x8000, 0xC000, 0xD000, 0xE000, 0xFF00, 0xFF05, 0x10000]
+    a, end = addr, addr + n
+    while a < end:
+        b = min([e for e in edges if e > a] + [end])
+        if a >= 0xFF00 and a < 0xFF05:
+            src = a                                               # MMU registers: RAM shown
+        elif 0x4000 <= a < 0x8000 and not cr & 2:
+            src = ROM_IMAGE + 0xC000 + a - 0x4000                 # BASIC LO
+        elif 0x8000 <= a < 0xC000 and lo_sel != 3:
+            src = (ROM_IMAGE + 0x10000 + a - 0x8000, IFROM_MEMORY + (a & 0x7FFF),
+                   dl.get('roml', CRT_MEMORY) + (a & 0x3FFF))[lo_sel]
+        elif 0xD000 <= a < 0xE000 and not cr & 1:
+            src = bank << 16 | a                                  # I/O: RAM shown
+        elif a >= 0xC000 and hi_sel != 3:
+            if 0xD000 <= a < 0xE000 and hi_sel == 0:
+                src = ROM_IMAGE + 0x14000 + a - 0xD000            # character ROM
+            else:
+                src = (ROM_IMAGE + 0x8000 + a - 0xC000, IFROM_MEMORY + (a & 0x7FFF),
+                       dl.get('romh', CRT_MEMORY) + (a & 0x3FFF))[hi_sel]
+        else:
+            src = (bank if a >= 0x400 else 0) << 16 | a
+        out += ch.read_mem(src, b - a)
+        a = b
+    names = ('system', 'internal', 'external', 'RAM')
+    note = (f'C128 mode, MMU $FF00=${cr:02X}: RAM bank {bank}, $8000 {names[lo_sel]}, $C000 {names[hi_sel]}'
+            + (', I/O at $D000' if not cr & 1 else '') + ('' if cr & 2 else ', BASIC LO at $4000'))
+    return bytes(out), note
+
+
 def read_as_cpu(ch, addr, n):
-    """Read C64 memory as the CPU sees it: BASIC and KERNAL ROM where $01 maps them in.
-    Needs the ROM copy the C64 port and Kawari cores keep at 0x0F0000; otherwise
-    (and for the I/O area) the RAM is returned. Returns (data, note)."""
+    """Read C64 memory as the CPU sees it: BASIC and KERNAL ROM where $01 maps them in
+    (on the C128 core in C128 mode, as its MMU maps it). Needs the ROM copy the C64
+    port, Kawari and C128 cores keep at 0x0F0000; otherwise (and for the I/O area)
+    the RAM is returned. Returns (data, note)."""
+    if ch.read_mem(DOWNLOAD + 0x0E, 1)[0] == 0x44:
+        st = c128_state(ch)
+        if st and not st['c64']:
+            return read_as_c128(ch, addr, n, st['cr'])
     data = bytearray(ch.read_mem(addr, n))
     if ch.read_mem(ROM_IMAGE + 4, 8) != b'CBMBASIC':
         return bytes(data), 'RAM only (this core has no ROM copy at $0F0000)'
@@ -228,7 +281,12 @@ def type_keys(ch, text, c128=False):
 
 
 def c128_mode(ch):
-    """C128 core in C128 mode: the C128 KERNAL's IRQ vector ($FA65) is in RAM at $0314."""
+    """C128 core in C128 mode: the MMU says so (download port $8AC), or, on older builds,
+    the C128 KERNAL's IRQ vector ($FA65) is in RAM at $0314."""
+    if ch.read_mem(DOWNLOAD + 0x0E, 1)[0] == 0x44:
+        st = c128_state(ch)
+        if st:
+            return not st['c64']
     return ch.read_mem(0x0314, 2) == b'\x65\xfa'
 
 
@@ -402,7 +460,7 @@ _ILLEGAL = {op for op in _OPS if _OPS[op][0] in ('SLO', 'RLA', 'SRE', 'RRA', 'SA
 #         $8E/$8F = 'M', version, $90/$91 break PC, $92-$96 A X Y S P, $97 = $01,
 #         $98/$99 live PC; version 2: $8C why it stopped (1 breakpoint, 2 break, 3 step,
 #         4 watch), $9A/$9B watched access address, $9C data, $9D bit 0 write, $9E/$9F its PC
-MONITOR = DEBUG_WINDOW + 0x80
+MONITOR = DEBUG_WINDOW + 0x880    # C128 core at $880; the C64 port and Kawari decode the low byte ($80)
 
 
 def monitor_present(ch):

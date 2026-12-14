@@ -279,16 +279,20 @@ class C64Tab:
                          'instruction there has not run yet. A read, write or access watch stops it after the '
                          'instruction that touched the address and shows who it was. While stopped, VIC, SID, '
                          'CIAs and timers keep running, and the other tabs still read and write memory. Step '
-                         'over uses breakpoint 4. Needs a core built with the USB monitor (watches: version 2).',
+                         'over uses breakpoint 4. Needs a core built with the USB monitor (watches: version 2). On the '
+                         'C128 core it follows the 8502 (not the Z80), and in C128 mode the code is read as its MMU '
+                         'maps it.',
                   foreground='#666', wraplength=1000, justify='left').pack(anchor='w', pady=(4, 0))
 
     def _mon_job(self, before=None):
         def job(ch, p):
             if not c64.monitor_present(ch):
-                raise ChacoError('this core has no USB monitor (build the C64 port with the monitor branch)')
+                raise ChacoError('this core has no USB monitor (the C64 port and Kawari cores on branch monitor, '
+                                 'the C128 core with the monitor)')
             if before:
                 before(ch)
             st = c64.monitor_state(ch)
+            st['c128'] = c64.c128_state(ch) if c64.download_present(ch) else None
             if not st['stopped']:
                 st['pc'] = st['live']          # running: show where the CPU is now
             code, note = c64.read_as_cpu(ch, st['pc'], min(0x40, 0x10000 - st['pc']))
@@ -376,7 +380,9 @@ class C64Tab:
                 f"A   ${st['a']:02X}   X ${st['x']:02X}   Y ${st['y']:02X}",
                 f"S   ${st['s']:02X}   P ${st['p']:02X}",
                 f"    {c64.flags(st['p'])}",
-                f"$01 ${st['port']:02X}", '', 'Stack (top first):']
+                f"$01 ${st['port']:02X}" + (f"   MMU ${st['c128']['cr']:02X}"
+                                            if st['c128'] and not st['c128']['c64'] else ''),
+                '', 'Stack (top first):']
         sp = (st['s'] + 1) & 0xFF
         for i in range(0, len(stack), 4):
             regs.append(f'  ${0x100 + sp + i:04X} ' + ' '.join(f'{b:02X}' for b in stack[i:i + 4]))

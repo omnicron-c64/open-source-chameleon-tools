@@ -89,7 +89,9 @@ cart core and the OEM core)
   Step over (runs a JSR's subroutine) and Run; four breakpoints, each an exec
   breakpoint or a read, write or access watch; why the CPU stopped (for a
   watch: which instruction read or wrote what); registers and flags, `$01`,
-  the top of the stack and a disassembly from the PC. While
+  the top of the stack and a disassembly from the PC. On the C128 core it
+  follows the 8502, shows the MMU configuration, and in C128 mode reads the
+  code as the MMU maps it. While
   breakpoints are armed ChamGUI checks about once a second and shows when one
   was hit.
 - Quick reads wait in a queue; only long jobs (flash, backups) refuse to start
@@ -154,7 +156,9 @@ running core after reading flash"). When it did not, it asks first.
 The monitor is a small addition to the C64 port core (branch `monitor` of
 [c64-chameleon64](https://github.com/omnicron-c64/c64-chameleon64)) and to the
 Kawari cart core (branch `monitor` of
-[kawari-chameleon64](https://github.com/omnicron-c64/kawari-chameleon64)). The T65
+[kawari-chameleon64](https://github.com/omnicron-c64/kawari-chameleon64)), and the
+C128 cart core has it for its 8502 (not the Z80; branch `usb-download` of the
+C128 core's tree). The T65
 CPU's opcode-fetch signal and registers are compared with up to four
 breakpoint addresses. On a hit (or a break request, or the end of a single
 step) that opcode fetch still runs, so the previous instruction's results are
@@ -168,11 +172,16 @@ or either. The access is recorded (address, data, read or write, and the PC of
 the instruction that made it) and the CPU stops at the end of that
 instruction, as VICE does. On the Kawari core a stopped CPU also stops driving
 the real C64 bus, so a stop does not keep re-reading the real CIAs (a CIA
-interrupt register read clears its flags).
+interrupt register read clears its flags). The C128 core does the same, and
+in C128 mode ChamGUI reads the code through the MMU configuration (`$FF00`,
+exported at `$8AD`): system ROMs, function ROMs, RAM bank 0 or 1. To make room,
+the C128 core with the monitor leaves out its Z80 I/O debug log.
 
 Registers cannot be changed: T65 has no way to load them from outside.
 
-Registers in the USB debug window (`0x40000000 +`):
+Registers in the USB debug window (`0x40000000 +`). The C128 core has them at
+`$880-$89F` (its `$80-$FF` held the Z80 I/O log); the C64 port and Kawari
+decode only the low byte, so ChamGUI uses `$880` for all three:
 
 | Offset | Write | Read |
 | --- | --- | --- |
@@ -202,8 +211,8 @@ it replaces the OSD loader's signals; a CRT download holds the machine in
 reset, and closing it attaches the cartridge and restarts it.
 
 The registers are at `$8A0` in the USB debug window. The C64 port and Kawari
-decode only the low byte, so they also answer at `$A0`; the C128 core uses
-`$80-$FF` for its Z80 I/O log and needs the `$8A0` address.
+decode only the low byte, so they also answer at `$A0`; the C128 core needs the
+`$8A0` address.
 
 | Offset | Write | Read |
 | --- | --- | --- |
@@ -213,7 +222,8 @@ decode only the low byte, so they also answer at `$A0`; the C128 core uses
 | `$8A4-$8A6` | | bytes received |
 | `$8A8/$8A9` | | live ROML 8K block: SDRAM address >> 13 (version 2) |
 | `$8AA/$8AB` | | live ROMH 8K block |
-| `$8AC` | | C128 core: bit 0 = the cartridge is a C128 cartridge |
+| `$8AC` | | C128 core: bit 7 = C128 core, bit 6 = C64 mode, bit 0 = the cartridge is a C128 cartridge |
+| `$8AD` | | C128 core: MMU configuration register (`$FF00`) |
 | `$8AE/$8AF` | | `$44` ('D'), version (2) |
 | `$1000-$1FFF` | the file's bytes, in order (address ignored) | |
 
@@ -223,7 +233,9 @@ C128 mode, the PRG index.
 
 On the Chameleon V1 (EP3C25), with the monitor (version 2) and download port
 version 2, the C64 port uses 23,872 of 24,624 logic elements, the Kawari cart
-core 24,343, and the C128 cart core (download port only) 24,145.
+core 24,343, and the C128 cart core 23,335 (without its Z80 I/O log; the
+download port alone, with the log, took 24,145, and the monitor added to that
+did not route).
 
 ## How slots are identified
 
@@ -292,8 +304,14 @@ with the core's PRG loader and RUN typed in C128 mode, a C64 cartridge
 starting in C64 mode (live banks shown) and its removal back to C128 mode,
 a C128 cartridge (`C128 CARTRIDGE` header) and an internal function ROM
 each started by the KERNAL's function ROM scan, and a four-bank Magic Desk
-128 cartridge reading a marker from each of its banks.
+128 cartridge reading a marker from each of its banks; the monitor on the
+C128 cart core: in C128 mode break at READY (the code read through the MMU
+matching the KERNAL ROM), steps into the IRQ entry, an exec breakpoint, read
+and write watches on a test loop (a write watch on an address that is only read
+not stopping), a read watch on `$DC0D` stopping in the C128 KERNAL IRQ handler,
+and a write watch set from the Monitor tab; in C64 mode (a C64 cartridge) an
+exec breakpoint in the cartridge and a step.
 
 ## Planned
 
-1. A monitor for the C128 cart core (its 8502 and, perhaps, the Z80).
+Nothing at the moment.
