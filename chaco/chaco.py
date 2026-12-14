@@ -683,6 +683,114 @@ def sd_command(ch, args, prog):
             put_one(local, remote)
 
 
+# --- USB disk (usb_disk.vhd): a disk image in SDRAM serves the core's internal drive ---
+DISK_IMAGE_ADDR = 0x800000       # SDRAM byte address of the image (1 MB window)
+DISK_WINDOW = 0x100000
+DISK_REG_BASES = (0xB0, 0x8B0)   # debug window offset: C64/Kawari cores, C128 core
+DISK_SIZES = {174848: 'D64 35 tracks', 175531: 'D64 35 tracks + error info',
+              196608: 'D64 40 tracks', 197376: 'D64 40 tracks + error info',
+              349696: 'D71', 351062: 'D71 + error info'}
+
+
+def disk_regs(ch):
+    """(register base, 16 register bytes) of the core's USB disk, or ChacoError."""
+    for base in DISK_REG_BASES:
+        r = ch.read_mem(DEBUG_BASE + base, 16)
+        if r[0x0E] == 0x55 and r[0] & 0x80 and 1 <= r[0x0F] < 0x10:
+            return base, r
+    raise ChacoError('the running core has no USB disk drive (needs a usb_disk build)')
+
+
+def disk_type(data):
+    """(description, flags) for an image; flags b0 = G64, b1 = double sided."""
+    if data[:8] == b'GCR-1541':
+        return 'G64', 1
+    kind = DISK_SIZES.get(len(data))
+    if kind is None:
+        raise ChacoError(f'{len(data)} bytes is not a .d64, .d71 or .g64 image size')
+    return kind, 2 if kind.startswith('D71') else 0
+
+
+def disk_status_text(r):
+    st = r[0]
+    size = r[2] | r[3] << 8 | r[4] << 16
+    if not st & 0x40:
+        return 'drive: OSD image (not USB)'
+    if not st & 1:
+        return 'drive: USB, empty (ejected)'
+    kind = 'G64' if st & 8 else DISK_SIZES.get(size, f'{size} bytes')
+    flags = [f for f, b in (('modified', 2), ('read-only', 0x20), ('busy', 4)) if st & b]
+    return (f'drive: USB, {kind}, {size} bytes' + (', ' + ', '.join(flags) if flags else '') +
+            f'; last block {r[5] | r[6] << 8}, blocks served {r[7]}')
+
+
+def disk_wait(ch, base, want_mounted, timeout=3.0):
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        r = ch.read_mem(DEBUG_BASE + base, 16)
+        if not r[0] & 4 and bool(r[0] & 1) == want_mounted:
+            return r
+        time.sleep(0.05)
+    raise ChacoError('the drive did not take the command (is it busy? drive switched off in the OSD?)')
+
+
+def disk_command(ch, args, prog):
+    base, r = disk_regs(ch)
+    reg = lambda off, data: ch.write_mem(DEBUG_BASE + base + off, bytes(data))
+    a = args.diskcmd
+    modified = r[0] & 0x41 == 0x41 and r[0] & 2
+    if a == 'status':
+        print(disk_status_text(r))
+    elif a == 'mount':
+        data = open(args.file, 'rb').read()
+        kind, flags = disk_type(data)
+        if len(data) > DISK_WINDOW:
+            raise ChacoError(f'{len(data)} bytes is larger than the {DISK_WINDOW // 1024} KB image window')
+        if flags & 2 and base != 0x8B0:
+            raise ChacoError('a .d71 needs the 1571 of the C128 core')
+        if modified and not args.discard:
+            raise ChacoError('the mounted USB disk was modified: "disk save FILE" first, or add --discard')
+        if r[0] & 0x41 == 0x41:
+            reg(0, [2])                                  # eject before the image changes under the drive
+            disk_wait(ch, base, False)
+        t0 = time.time()
+        ch.write_mem(DISK_IMAGE_ADDR, data, prog(f'Uploading {os.path.basename(args.file)}', len(data)))
+        dt = time.time() - t0
+        if args.verify and ch.read_mem(DISK_IMAGE_ADDR, len(data), prog('Verifying', len(data))) != data:
+            raise ChacoError('VERIFY FAILED: the image in SDRAM differs; not mounted')
+        if args.ro:
+            flags |= 4
+        n = len(data)
+        reg(1, [flags, n & 0xFF, n >> 8 & 0xFF, n >> 16 & 0xFF])
+        reg(0, [1])
+        r = disk_wait(ch, base, True)
+        log(f"mounted '{os.path.basename(args.file)}' ({kind}) in {dt:.1f} s ({n / 1024 / max(dt, 0.001):.1f} KB/s)")
+        print(disk_status_text(r))
+    elif a == 'eject':
+        if modified and not args.discard:
+            raise ChacoError('the USB disk was modified: "disk save FILE" first, or add --discard')
+        reg(0, [2])
+        print(disk_status_text(disk_wait(ch, base, False)))
+    elif a == 'save':
+        if r[0] & 0x41 != 0x41:
+            raise ChacoError('no USB disk is mounted')
+        n = r[2] | r[3] << 8 | r[4] << 16
+        # Clear "modified" before reading: a drive write during the read sets it again,
+        # and then the image is read once more so the file has every write.
+        for attempt in range(3):
+            reg(0, [3])
+            data = ch.read_mem(DISK_IMAGE_ADDR, n, prog('Reading', n))
+            time.sleep(0.2)                              # a block write in flight sets the flag at its end
+            if not ch.read_mem(DEBUG_BASE + base, 16)[0] & 2:
+                break
+            log('the drive wrote during the read; reading again...')
+        else:
+            log('warning: the drive kept writing; the file may miss its last writes (still marked modified)')
+        with open(args.file, 'wb') as f:
+            f.write(data)
+        log(f"saved '{args.file}' ({n} bytes)")
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description='Turbo Chameleon 64 USB tool (chacocmd replacement).')
     p.add_argument('--debug', action='store_true', help='print every USB packet')
@@ -767,6 +875,18 @@ def main(argv=None):
     t = sds.add_parser('mkdir', help='create a directory'); t.add_argument('path')
     t = sds.add_parser('mv', help='rename or move a file or directory'); t.add_argument('old'); t.add_argument('new')
     sds.add_parser('df', help='free and total space (can take a while on a big card)')
+
+    s = sp('disk', 'USB disk: mount a .d64/.g64 (.d71 on the C128 core) from the PC in the internal drive')
+    dks = s.add_subparsers(dest='diskcmd', required=True, metavar='action')
+    t = dks.add_parser('mount', help='upload an image to SDRAM and mount it')
+    t.add_argument('file'); t.add_argument('--ro', action='store_true', help='write-protected')
+    t.add_argument('--verify', action='store_true', help='read the upload back before mounting')
+    t.add_argument('--discard', action='store_true', help='replace a modified USB disk without saving it')
+    t = dks.add_parser('eject', help='eject the USB disk (the drive stays empty)')
+    t.add_argument('--discard', action='store_true', help='eject a modified disk without saving it')
+    dks.add_parser('status', help='what the drive holds')
+    t = dks.add_parser('save', help='save the mounted image (with the drive\'s writes) to a file')
+    t.add_argument('file')
 
     args = p.parse_args(argv)
     prog = lambda label, total: Progress(label, total, not args.noprogress)
@@ -947,6 +1067,8 @@ def main(argv=None):
             bus_access(ch, args.addr, args.value, write=True)
         elif c == 'sd':
             sd_command(ch, args, prog)
+        elif c == 'disk':
+            disk_command(ch, args, prog)
         return 0
     finally:
         ch.close()
