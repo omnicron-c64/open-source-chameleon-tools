@@ -97,7 +97,8 @@ class C64Tab:
         ttk.Entry(bar, textvariable=self.scr_addr, width=7).pack(side='left')
         self.scr_lower = tk.BooleanVar(value=False)
         ttk.Checkbutton(bar, text='Lower case', variable=self.scr_lower).pack(side='left', padx=8)
-        ttk.Label(bar, text='("auto" uses the KERNAL screen page at $0288; colours are not shown)',
+        ttk.Label(bar, text='("auto": the KERNAL\'s screen page; in C128 mode the 40- or 80-column screen '
+                            'in use; no colours)',
                   foreground='#666').pack(side='left', padx=6)
         self.scr = tk.Text(f, width=42, height=27, font=('Consolas', 14), bg=C64_BG, fg=C64_FG,
                            relief='flat', padx=10, pady=8, state='disabled', cursor='arrow')
@@ -512,6 +513,8 @@ class C64Tab:
         if reset and self._is_oem(slot):
             reset = False
             self.app.say(f'Slot {slot} is the OEM core: not restarting it (that would bring back its menu).')
+        back = slot if slot is not None else self.app.dev.last_started     # for a switch to C128 mode
+        switched = []
 
         def job(ch, p):
             if reset:
@@ -534,6 +537,23 @@ class C64Tab:
                                      'tries to boot from disk). Wait for READY, or tick "Reset the C64 before running".')
             else:
                 raise ChacoError('C64 RAM is not visible over USB: is a C64 core running? ' + self.OEM_HINT)
+            # On the C128 core: a C64 BASIC program ($0801) needs C64 mode, a C128 one ($1C01) C128 mode
+            if c64.download_present(ch) and c64.c128_state(ch):
+                if load == 0x0801 and mode == 'c128':
+                    c64.go64(ch)
+                    mode = 'c64'
+                    switched.append('switched to C64 mode with GO64')
+                elif load == 0x1C01 and mode == 'c64':
+                    if back is None:
+                        raise ChacoError('this is a C128 BASIC program and the C128 core is in C64 mode; tick '
+                                         '"Reset the C64 before running" (the core starts in C128 mode)')
+                    ch.start_core(back)
+                    self.app.dev.last_started = back
+                    time.sleep(1.5)
+                    mode = c64.wait_ready_any(ch, 20)
+                    if mode != 'c128':
+                        raise ChacoError(f'slot {back} did not come back in C128 mode at READY')
+                    switched.append('restarted the core into C128 mode')
             if mode == 'c128':
                 # C128 mode: the core's own PRG loader sets the BASIC 7 pointers
                 if not c64.download_present(ch):
@@ -551,7 +571,8 @@ class C64Tab:
 
         def done(res):
             ld, en, mode = res
-            self.app.say(f'{label}: {what}, ${ld:04X}-${en - 1:04X} written'
+            self.app.say(f'{label}: {what}, ' + ''.join(s + ', ' for s in switched)
+                         + f'${ld:04X}-${en - 1:04X} written'
                          + (' in C128 mode' if mode == 'c128' else '')
                          + (f', typed {cmd}.' if cmd else ' (not started).'))
             self.app.history('run prg', name=label, load=f'${ld:04X}', end=f'${en:04X}', command=cmd, slot=slot)
@@ -693,23 +714,34 @@ class C64Tab:
             return
 
         def job(ch, p):
-            addr = fixed if fixed is not None else ch.read_mem(0x0288, 1)[0] << 8
-            return addr, ch.read_mem(addr, 1000)
+            kind = 'vic'
+            if fixed is not None:
+                addr = fixed
+            elif not c64.c64_ram_visible(ch) and c64.c128_mode(ch):
+                kind, addr = c64.c128_screen(ch)         # C128 mode: from the C128 KERNAL's variables
+            else:
+                addr = ch.read_mem(0x0288, 1)[0] << 8
+            cols = 80 if kind == 'vdc' else 40
+            return addr, cols, kind, ch.read_mem(addr, cols * 25)
 
         def done(res):
-            addr, data = res
+            addr, cols, kind, data = res
             lower = bool(self.scr_lower.get())
-            self.scr.configure(state='normal')
+            self.scr.configure(state='normal', width=cols + 2,
+                               font=('Consolas', 14 if cols == 40 else 10))
             self.scr.delete('1.0', 'end')
             for row in range(25):
-                for col in range(40):
-                    code = data[row * 40 + col]
+                for col in range(cols):
+                    code = data[row * cols + col]
                     self.scr.insert('end', c64.screen_char(code, lower), ('rev',) if code & 0x80 else ())
                 if row < 24:
                     self.scr.insert('end', '\n')
             self.scr.configure(state='disabled')
             if not quiet:
-                self.app.say(f'Screen read from ${addr:04X}.')
+                self.app.say('Screen read from ' + (
+                    f'VDC RAM ${addr - c64.VDC_RAM:04X} (80 columns, USB 0x{addr:06X}; the core\'s copy of VDC RAM '
+                    'misses the VDC\'s block fills, so areas cleared since the start may show old characters)'
+                    if kind == 'vdc' else f'${addr:04X}') + '.')
         self.run('Reading the screen', job, done=done, quiet=quiet)
 
     # -------------------------------------------------------------------- memory ---

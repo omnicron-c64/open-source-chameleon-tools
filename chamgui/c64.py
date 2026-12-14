@@ -319,6 +319,39 @@ def wait_ready_any(ch, timeout=20.0):
     return None
 
 
+C128_VM1 = 0x0A2C          # C128 KERNAL: $D018 value of the 40-column text screen
+C128_VM3 = 0x0A2E          # C128 KERNAL: VDC text screen start, high byte
+C128_MODE = 0x00D7         # C128 KERNAL: bit 7 = the 80-column (VDC) screen is the active one
+VDC_RAM = 0x610000         # C128 core: the VDC's 64 KB RAM in SDRAM
+
+
+def c128_screen(ch):
+    """C128 mode: ('vic', address) of the 40-column screen, or ('vdc', USB address) of the
+    80-column screen when that is the active one."""
+    if ch.read_mem(C128_MODE, 1)[0] & 0x80:
+        return 'vdc', VDC_RAM + (ch.read_mem(C128_VM3, 1)[0] << 8)
+    return 'vic', (ch.read_mem(C128_VM1, 1)[0] >> 4) * 0x400
+
+
+def go64(ch, timeout=10.0):
+    """C128 core in C128 mode at READY: type GO64, answer Y, wait for the C64 READY prompt."""
+    from .device import ChacoError
+    type_keys(ch, 'GO64\r', c128=True)
+    time.sleep(0.5)
+    end = time.time() + 5
+    while not c128_at_ready(ch):                 # waiting at "ARE YOU SURE?"
+        if not c128_mode(ch):
+            break
+        if time.time() > end:
+            raise ChacoError('GO64 did not ask "ARE YOU SURE?"')
+        time.sleep(0.2)
+    if c128_mode(ch):
+        type_keys(ch, 'Y\r', c128=True)
+    time.sleep(1.0)
+    if not wait_ready(ch, timeout):
+        raise ChacoError('the C128 did not reach the C64 READY prompt after GO64')
+
+
 def basic_start_line(prg_body, load):
     """If the PRG is a BASIC program starting with 'SYS nnnn', return nnnn."""
     if load != 0x0801 or len(prg_body) < 8:

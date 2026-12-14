@@ -321,7 +321,7 @@ def play(ch, sid, song, progress=None):
     """At READY in C64 mode: load the tune and start it. Returns a dict for the GUI."""
     if not c64.c64_ram_visible(ch):
         if c64.c128_mode(ch):
-            raise c64_error('the C128 core is in C128 mode; switch it to C64 mode (GO64) first')
+            raise c64_error('the C128 core is in C128 mode; switch it to C64 mode first (GO64)')
         raise c64_error('C64 RAM is not visible over USB: is a C64 core running?')
     if not c64.wait_ready(ch, 3):
         raise c64_error('the C64 is not at the READY prompt')

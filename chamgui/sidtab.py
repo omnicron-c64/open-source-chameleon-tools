@@ -260,8 +260,6 @@ class SidTab:
                 self.app.dev.last_started = slot
                 time.sleep(1.5)
                 mode = c64.wait_ready_any(ch, 20)
-                if mode == 'c128':
-                    raise ChacoError('the core started in C128 mode; the SID player needs C64 mode')
                 if not mode:
                     raise ChacoError(f'slot {slot} did not reach the READY prompt with its RAM visible over USB')
             elif old and old['stub'] is not None:
@@ -269,14 +267,21 @@ class SidTab:
                     raise ChacoError('the playing tune did not stop; tick "Restart the core before playing"')
                 time.sleep(0.3)
                 c64.wait_ready(ch, 5)
-            return sid.play(ch, t, song, p)
+            go64 = not c64.c64_ram_visible(ch) and c64.c128_mode(ch)
+            if go64:                         # C128 core in C128 mode: the player needs C64 mode
+                if not c64.c128_at_ready(ch):
+                    raise ChacoError('the C128 is not at the READY prompt, so it cannot be switched to C64 mode')
+                c64.go64(ch)
+            res = sid.play(ch, t, song, p)
+            res['go64'] = go64
+            return res
 
         def done(res):
             length = self._length(t, song)
             self.playing = {'tune': t, 'song': song, 'stub': res['stub'], 'start': time.time(),
                             'length': length, 'pal': res['pal'], 'count': None}
-            self.app.say(f'Playing "{t.title}" song {song}/{t.songs} ({"PAL" if res["pal"] else "NTSC"} C64): '
-                         f'{res["how"]}.')
+            self.app.say(f'Playing "{t.title}" song {song}/{t.songs} ({"PAL" if res["pal"] else "NTSC"} C64'
+                         + (', switched from C128 mode with GO64' if res['go64'] else '') + f'): {res["how"]}.')
             self.app.history('sid play', name=t.name, title=t.title, song=song, slot=slot)
             self._show()
         self.run(f'Playing {t.title or t.name}', job, done=done, light=False)

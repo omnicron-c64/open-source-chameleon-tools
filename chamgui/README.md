@@ -99,7 +99,16 @@ cart core and the OEM core)
   is C64-only.
 - Screen: the 40x25 text screen from RAM (screen page from `$0288`, or any
   address), upper or lower case, reverse characters; no colours (colour RAM
-  is I/O). Optional refresh every second.
+  is I/O). Optional refresh every second. On the C128 core in C128 mode
+  "auto" follows the C128 KERNAL: the 40-column screen from `$0A2C`, or, when
+  the 80-column screen is the active one (`$D7` bit 7), 80x25 from the VDC RAM
+  copy the core keeps at `0x610000` (start from `$0A2E`). That copy gets the
+  characters the CPU writes but not the VDC's block fills, so areas cleared
+  since the start can still show old characters.
+- Mode switching on the C128 core: Run of a C64 BASIC program (`$0801`) in C128
+  mode first types `GO64` and answers `Y`; a C128 BASIC program (`$1C01`) in C64
+  mode restarts the core, which comes up in C128 mode (ChamGUI waits while it
+  looks for a boot disk). The SID player switches to C64 mode the same way.
 - Memory: hex view with paging, write bytes, save a range as `.prg` or raw,
   load a file at an address. "ROMs as the CPU sees them" shows BASIC and
   KERNAL ROM where `$01` maps them in, using the ROM copy these cores keep at
@@ -132,7 +141,7 @@ differences:
   running a program; it checks for READY instead. It has no CPU samples and no
   ROM copy, so Memory and Disassembly show RAM only.
 
-**SID player** (C64 port, Kawari cart core, C128 cart core in C64 mode)
+**SID player** (C64 port, Kawari cart core, C128 cart core: switched to C64 mode with GO64 if needed)
 - Plays `.sid` tunes (PSID and RSID) on the C64: open a file, drop one on the
   tab, or pick from a playlist folder (its `.sid` files, with subfolders).
   Shows title, author, released, format and load range; a song selector
@@ -401,8 +410,12 @@ Sisters song 3); from the tab: restart, play, song change, auto-advance to the
 next song, play-call counter and Stop. The Assembly64 tab against the live
 service: filters, search with name, group, type, repository and year, an
 item's files, downloads (a 256 KB `.crt`, `.sid` files) and Play SID handing a
-tune to the SID player. Not yet tested: the C64 port and C128 cores for the
-SID player, a BASIC (RSID) tune, Save to SD card, and running a `.prg`, disk
+tune to the SID player. On the C128 cart core (slot 15, with the download
+port and monitor): Screen "auto" in C128 mode (40 columns from `$0400`, then 80
+columns from the VDC RAM copy after ESC X), a C64 BASIC program run from C128
+mode (GO64), a C128 BASIC program run from C64 mode (restart into C128 mode),
+and the SID player started in C128 mode (GO64, then Commando at 50 Hz and Stop
+back to READY). Not yet tested: the C64 port core for the SID player, a BASIC (RSID) tune, Save to SD card, and running a `.prg`, disk
 image or `.crt` from Assembly64 on the hardware (those go through the C64
 tab's own Run and Insert cartridge).
 
