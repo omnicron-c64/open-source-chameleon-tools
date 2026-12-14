@@ -76,7 +76,9 @@ cart core and the OEM core)
   into RAM at its load address, the BASIC pointers are set as `LOAD` would set
   them, and `RUN` (BASIC at `$0801`) or `SYS <address>` is typed into the
   keyboard buffer. By default the core is restarted first and ChamGUI waits
-  for the READY prompt.
+  for the READY prompt. The disk image itself is not mounted as a drive, so a
+  program that loads more files from the disk (a loader, a multi-part game)
+  will not find them: attach the image from the core's OSD instead.
 - Cartridges (cores built with the USB download port, see below: the C64
   port, the Kawari cart core and the C128 cart core): Insert cartridge sends a
   `.crt` file (or drop it on the tab) and the machine restarts with it; Remove
@@ -424,7 +426,7 @@ Kill, Split Personalities, Ghouls 'n' Ghosts, Gazza 2, Enduro Racer, Lazer-Force
 played back to back, each at its rate and stopped to READY; the RSIDs Better
 Late Than Never, Antics Chip War and Great Giana Sisters; the BASIC RSID
 Telengard; and the SID tab (restart, songs, auto-advance, Stop). Not yet
-tested: Save to SD card and disk images from Assembly64.
+tested: Save to SD card.
 
 Assembly64 Run on the hardware (search, pick the file, Run): the C64 PRG
 1nvader and the cartridge Shelter, as Magic Desk and as EasyFlash, start on
@@ -434,7 +436,10 @@ fire). On the C128 cart core (slot 15): the C128 PRG LogiTrumps VS Joy runs in
 C128 mode, 1nvader runs after GO64, and the Magic Desk Shelter starts in C64
 mode. The only C128 cartridge on Assembly64, C128 Device Manager 1.99 (a
 1541 Ultimate II tool, hardware type 1 in its header), is sent and attached
-but crashes the C128, also with the type set to 0.
+but crashes the C128, also with the type set to 0. Disk images from Assembly64
+on the C64 port core: the single-file game Memory 64 (Blazon) runs from its
+`.d64`; Shelter's `.d64` LOADER starts and then waits for its STORY file from
+the drive, as expected with no image mounted.
 
 ## Planned
 
