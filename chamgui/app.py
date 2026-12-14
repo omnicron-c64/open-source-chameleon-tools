@@ -12,7 +12,7 @@ import time
 import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
-from . import a64tab, c64tab, consoletab, device, kawaritab, library, sdtab, sidtab
+from . import a64tab, c64tab, consoletab, device, hostlink, kawaritab, library, sdtab, sidtab
 from .device import SLOT_SIZE, FLASH_SIZE, CONFIG_OFFSET, ChacoError, chaco
 from .store import Store, sha256
 
@@ -24,6 +24,7 @@ except ImportError:
 APP = 'ChamGUI'
 POLL_MS = 50
 STATUS_EVERY_MS = 3000
+LINK_EVERY_MS = 500         # heartbeat for the core0 menu's USB start hand-off
 
 
 def fmt_size(n):
@@ -50,6 +51,8 @@ class App:
         self._build()
         root.after(POLL_MS, self._pump)
         root.after(300, self._poll_status)
+        self._beat = 0
+        root.after(LINK_EVERY_MS, self._poll_link)
         self.say(f'{APP} ready. Data folder: {self.store.root}')
         if tkinterdnd2 is None:
             self.say('Drag and drop is off (optional package tkinterdnd2 not installed); use the buttons.')
@@ -135,6 +138,9 @@ class App:
                         command=self._save_opts).pack(side='left')
         ttk.Checkbutton(opts, text='Restart the running core after reading flash', variable=self.restart_var,
                         command=self._save_opts).pack(side='left', padx=16)
+        self.link_var = tk.BooleanVar(value=self.store.settings.get('core0_usb_start', True))
+        ttk.Checkbutton(opts, text='Start the slots the core0 menu asks for', variable=self.link_var,
+                        command=self._save_opts).pack(side='left')
         hint = ('Reading or writing flash stops the running core. Writing needs the SD card out. '
                 'Double-click a slot to start it. \u2248 = matched by samples, \u2713 = confirmed by a full check.')
         if tkinterdnd2:
@@ -147,6 +153,7 @@ class App:
     def _save_opts(self):
         self.store.settings['auto_backup'] = bool(self.auto_backup_var.get())
         self.store.settings['restart_after_read'] = bool(self.restart_var.get())
+        self.store.settings['core0_usb_start'] = bool(self.link_var.get())
         self.store.save_settings()
 
     def _identify(self, s):
@@ -523,6 +530,36 @@ class App:
         if self.dev.idle():
             self.run('status', lambda ch, p: device.device_info(ch), done=self._got_info, quiet=True)
         self.root.after(STATUS_EVERY_MS, self._poll_status)
+
+    def _poll_link(self):
+        """Tell a running core0 menu that ChamGUI is here, and start the slot it asks for
+        (a core the menu starts itself with the USB cable in only gives a black screen)."""
+        if self.dev.ch is not None and self.dev.idle():     # the status poll does the connecting
+            self._beat = (self._beat + 1) & 0xFF
+            on = bool(self.link_var.get())
+
+            def job(ch, p, beat=self._beat):
+                r = hostlink.tick(ch, beat, on)
+                if r and r.get('slot'):
+                    r['size'] = ch.start_core(r['slot'])
+                    self.dev.last_started = r['slot']
+                return r
+            self.run('core0 link', job, done=self._link_done, quiet=True, light=True)
+        self.root.after(LINK_EVERY_MS, self._poll_link)
+
+    def _link_done(self, r):
+        if not r or 'asked' not in r:
+            return
+        slot = r['asked']
+        if r.get('slot'):
+            name = self.slots[slot]['name'] if 0 <= slot < len(self.slots) and self.slots[slot] else ''
+            self.say(f'The core0 menu asked for slot {slot}: started {name}'.rstrip() + '.')
+            self.history('start', slot=slot, name=name, via='core0 menu')
+            self._fill_slots()
+        elif r['answer'] == hostlink.ANS_OFF:
+            self.say(f'The core0 menu asked for slot {slot}; not started (the option is off).')
+        else:
+            self.say(f'The core0 menu asked for slot {slot}; refused.')
 
     def _got_info(self, info):
         keep = self.info.get('flash_id') if self.info else None

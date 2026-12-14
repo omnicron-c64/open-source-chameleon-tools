@@ -51,6 +51,13 @@ program can use the Chameleon's USB connection at a time.
   (for example after flashing with another tool).
 - "Full check" reads a whole core (about 30 seconds) to confirm the match,
   and offers to add an unknown core to the library.
+- Starting cores from the core0 menu with the USB cable in: a core the menu
+  starts by itself then only gives a black screen, while the same slot started
+  over USB works. While the core0 menu runs, ChamGUI writes a heartbeat into
+  its mailbox; a menu that supports it then asks ChamGUI for the slot you pick,
+  and ChamGUI starts it ("Start the slots the core0 menu asks for", on by
+  default; slot 0 is refused). The mailbox bytes are described in `hostlink.py`.
+  ChamGUI only writes them while the mailbox carries the `CORE0` signature.
 
 **SD card** (for the core0 menu core, v0.3 or later)
 - Browses the SD card through the running core0 menu: folders, sizes, dates.
@@ -358,6 +365,7 @@ another folder):
 | `kawaritab.py` | the Kawari tab |
 | `consoletab.py` | the Console tab |
 | `sdtab.py` | the SD card tab (core0 menu core) |
+| `hostlink.py` | heartbeat and slot-start requests between ChamGUI and the core0 menu |
 | `sid.py` | `.sid` files, the PSID player stub (a tiny 6502 assembler), loading and stopping tunes, HVSC song lengths |
 | `sidtab.py` | the SID player tab |
 | `assembly64.py` | client for the Assembly64 API (search, presets, an item's files, download) |
@@ -441,6 +449,12 @@ on the C64 port core: the single-file game Memory 64 (Blazon) runs from its
 the drive, as expected with no image mounted. Save to SD card from Assembly64 (core0 menu core
 v0.3, slot 2): a `.crt`, a `.d64` and a `.sid` written into a new folder read
 back identical.
+
+Core0 menu hand-off, ChamGUI side (core0 v0.3 in slot 2, with the menu's
+request bytes written by a test script, since the menu does not send them yet):
+the heartbeat counts and the host flag is set; a request for slot 0 is
+refused, one with the option off is answered "off", and one for slot 7 starts
+the C64 port core, which comes up at READY. Not yet tested: the menu side.
 
 ## Planned
 

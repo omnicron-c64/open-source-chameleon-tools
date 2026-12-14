@@ -39,6 +39,7 @@ class Store:
         self.settings = self._load(self.settings_path, {
             'auto_backup': True,       # back up a slot before writing it
             'restart_after_read': True,
+            'core0_usb_start': True,   # start the slots the core0 menu asks for
         })
 
     # --- json helpers ---------------------------------------------------------------
