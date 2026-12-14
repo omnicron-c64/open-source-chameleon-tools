@@ -34,33 +34,40 @@ class A64Tab:
         nb.add(f, text='Assembly64')
         self.frame = f
 
+        # Like the Ultimate's search screen: four text fields, then the presets (drop-down
+        # lists the server supplies, so they follow the database without a ChamGUI update).
         form = ttk.Frame(f)
         form.pack(fill='x')
-        self.v = {k: tk.StringVar(value='') for k in ('name', 'group', 'category', 'type', 'repo', 'year', 'aql')}
+        self.v = {k: tk.StringVar(value='') for k, _ in assembly64.TEXT_FIELDS}
+        self.v['aql'] = tk.StringVar(value='')
         col = 0
-        for key, label, width in (('name', 'Name', 22), ('group', 'Group', 14)):
+        for key, label in assembly64.TEXT_FIELDS:
             ttk.Label(form, text=label).grid(row=0, column=col, sticky='w')
-            e = ttk.Entry(form, textvariable=self.v[key], width=width)
+            e = ttk.Entry(form, textvariable=self.v[key], width=22 if key == 'name' else 14)
             e.grid(row=0, column=col + 1, sticky='w', padx=(2, 8))
             e.bind('<Return>', lambda ev: self.search())
             col += 2
-        self.combos = {}
-        for key, label, width in (('category', 'Category', 11), ('type', 'Type', 6), ('repo', 'Repository', 12)):
-            ttk.Label(form, text=label).grid(row=0, column=col, sticky='w')
-            cb = ttk.Combobox(form, textvariable=self.v[key], width=width, values=('',))
-            cb.grid(row=0, column=col + 1, sticky='w', padx=(2, 8))
+        ttk.Button(form, text='Search', command=self.search).grid(row=0, column=col, padx=4)
+        ttk.Button(form, text='Clear', command=self.clear_form).grid(row=0, column=col + 1, padx=4)
+        pre = ttk.Frame(f)
+        pre.pack(fill='x', pady=(4, 0))
+        self.pv, self.combos, self.preset_keys = {}, {}, {}   # preset type -> var, combobox, {shown name: aqlKey}
+        labels = {'category': 'Category', 'subcat': 'Subcategory', 'repo': 'Repository', 'type': 'Type',
+                  'rating': 'Rating', 'date': 'Year', 'latest': 'Latest', 'sort': 'Sort by', 'order': 'Order'}
+        widths = {'subcat': 20, 'repo': 18, 'category': 10, 'latest': 9, 'type': 5, 'rating': 5, 'date': 5}
+        for i, key in enumerate(assembly64.PRESET_FIELDS):
+            ttk.Label(pre, text=labels[key]).grid(row=0, column=2 * i, sticky='w')
+            self.pv[key] = tk.StringVar(value='')
+            cb = ttk.Combobox(pre, textvariable=self.pv[key], width=widths.get(key, 8), values=('',), state='readonly')
+            cb.grid(row=0, column=2 * i + 1, sticky='w', padx=(2, 8))
             self.combos[key] = cb
-            col += 2
-        ttk.Label(form, text='Year').grid(row=0, column=col, sticky='w')
-        ttk.Entry(form, textvariable=self.v['year'], width=6).grid(row=0, column=col + 1, sticky='w', padx=(2, 8))
-        ttk.Button(form, text='Search', command=self.search).grid(row=0, column=col + 2, padx=4)
         adv = ttk.Frame(f)
         adv.pack(fill='x', pady=(4, 6))
         ttk.Label(adv, text='More AQL').pack(side='left')
         e = ttk.Entry(adv, textvariable=self.v['aql'], width=40)
         e.pack(side='left', padx=(2, 12))
         e.bind('<Return>', lambda ev: self.search())
-        ttk.Label(adv, text='e.g. (rating:>=5) & (sort:year) & (order:desc)', foreground='#666').pack(side='left')
+        ttk.Label(adv, text='added as is, e.g. (name:"x") | (name:"y")', foreground='#666').pack(side='left')
         ttk.Label(adv, text='Client id').pack(side='left', padx=(20, 2))
         self.client_id = tk.StringVar(value=st.get('a64_client_id', assembly64.DEFAULT_CLIENT_ID))
         ce = ttk.Entry(adv, textvariable=self.client_id, width=10)
@@ -71,12 +78,12 @@ class A64Tab:
         pan.pack(fill='both', expand=True)
         top = ttk.Frame(pan)
         pan.add(top, weight=3)
-        cols = ('group', 'year', 'released', 'cat')
+        cols = ('group', 'year', 'rating', 'cat', 'updated')
         self.rtv = ttk.Treeview(top, columns=cols, selectmode='browse')
         self.rtv.heading('#0', text='Name', anchor='w')
         self.rtv.column('#0', width=300)
-        for c, t, w in (('group', 'Group / author', 220), ('year', 'Year', 50), ('released', 'Released', 90),
-                        ('cat', 'Category', 150)):
+        for c, t, w in (('group', 'Group / author', 220), ('year', 'Year', 50), ('rating', 'Rating', 55),
+                        ('cat', 'Category', 150), ('updated', 'Updated', 90)):
             self.rtv.heading(c, text=t, anchor='w')
             self.rtv.column(c, width=w)
         sb = ttk.Scrollbar(top, command=self.rtv.yview)
@@ -157,18 +164,28 @@ class A64Tab:
             presets, cats = res
             self.cats = cats
             for p in presets:
-                key = {'category': 'category', 'type': 'type', 'repo': 'repo'}.get(p.get('type'))
-                if key:
-                    self.combos[key].configure(values=[''] + [v['aqlKey'] for v in p['values']])
+                key = p.get('type')
+                if key in self.combos:
+                    names = {}
+                    for v in p.get('values', []):
+                        shown = v.get('name') or v['aqlKey']
+                        if shown in names:                  # keep the list unambiguous
+                            shown = f"{shown} ({v['aqlKey']})"
+                        names[shown] = v['aqlKey']
+                    self.preset_keys[key] = names
+                    self.combos[key].configure(values=[''] + list(names))
             self.info.set('Assembly64 ready: type a name and press Search.')
         self.bg('Reading Assembly64 filters', lambda: (cl.presets(), cl.categories()), done)
 
     # ------------------------------------------------------------------- search ---
     def search(self):
-        v = {k: x.get() for k, x in self.v.items()}
-        q = assembly64.build_query(v['name'], v['group'], v['category'], v['repo'], v['type'], v['year'], v['aql'])
+        if not self.cats and not self.net_busy:
+            self.load_presets()
+        text = {k: x.get() for k, x in self.v.items() if k != 'aql'}
+        presets = {k: self.preset_keys.get(k, {}).get(x.get(), x.get()) for k, x in self.pv.items()}
+        q = assembly64.build_query(text, presets, self.v['aql'].get())
         if not q:
-            messagebox.showinfo(APP, 'Type a name, a group or some AQL first.')
+            messagebox.showinfo(APP, 'Type a name, a group, a handle or an event, or pick a filter first.')
             return
         self._save()
         self.query, self.offset = q, 0
@@ -176,6 +193,10 @@ class A64Tab:
         self.rtv.delete(*self.rtv.get_children())
         self.ftv.delete(*self.ftv.get_children())
         self._fetch()
+
+    def clear_form(self):
+        for x in list(self.v.values()) + list(self.pv.values()):
+            x.set('')
 
     def more(self):
         if self.query and len(self.results) == self.offset and self.offset:
@@ -200,7 +221,8 @@ class A64Tab:
                 if h and h != who:
                     who = f'{who} / {h}' if who else h
                 self.rtv.insert('', 'end', iid=str(i), text=it.get('name', '?'), values=(
-                    who, it.get('year') or '', it.get('released', ''), cats.get(it.get('category'), it.get('category'))))
+                    who, it.get('year') or '', it.get('rating') or '',
+                    cats.get(it.get('category'), it.get('category')), (it.get('updated') or '')[:10]))
             self.offset = off + PAGE
             more = ' (More results for the next page)' if len(items) == PAGE else ''
             self.info.set(f'{len(self.results)} result(s) for {q}{more}')

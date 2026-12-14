@@ -58,7 +58,7 @@ class Assembly64:
         return {}
 
     def search(self, aql, offset=0, limit=100):
-        """Items: {'id', 'category', 'name', 'group', 'handle', 'year', 'released', 'rating', ...}."""
+        """Items: {'id', 'category', 'name', 'group', 'handle', 'year', 'rating', 'updated', ...}."""
         return self._get(f'/search/aql/{int(offset)}/{int(limit)}?query=' + urllib.parse.quote(aql)) or []
 
     def entries(self, item_id, category):
@@ -70,14 +70,23 @@ class Assembly64:
         return self._get(f'/search/bin/{urllib.parse.quote(str(item_id))}/{int(category)}/{int(file_id)}', raw=True)
 
 
-def build_query(name='', group='', category='', repo='', ftype='', year='', extra=''):
-    """AQL from the search form, like the Ultimate's: (name:"x") & (category:games) ..."""
+TEXT_FIELDS = (('name', 'Name'), ('group', 'Group'), ('handle', 'Handle'), ('event', 'Event'))
+# The Ultimate's preset lines, in its order; the values come from presets().
+PRESET_FIELDS = ('category', 'subcat', 'repo', 'type', 'rating', 'date', 'latest', 'sort', 'order')
+
+
+def build_query(text=None, presets=None, extra=''):
+    """AQL from the search form, like the Ultimate's: (name:"x") & (category:games) ...
+    text: {field: typed text}; presets: {preset type: aqlKey}."""
     parts = []
-    for key, val in (('name', name), ('group', group), ('category', category), ('repo', repo),
-                     ('type', ftype), ('date', year)):
-        val = (val or '').replace('"', '').strip()
+    for key, _ in TEXT_FIELDS:
+        val = ((text or {}).get(key) or '').replace('"', '').strip()
         if val:
-            parts.append(f'({key}:"{val}")' if key in ('name', 'group') else f'({key}:{val})')
+            parts.append(f'({key}:"{val}")')
+    for key in PRESET_FIELDS:
+        val = ((presets or {}).get(key) or '').replace('"', '').strip()
+        if val:
+            parts.append(f'({key}:{val})')
     if extra.strip():
         parts.append(extra.strip())
     return ' & '.join(parts)

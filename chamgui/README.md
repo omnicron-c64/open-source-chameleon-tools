@@ -187,9 +187,12 @@ differences:
 
 **Assembly64** (searches the Assembly64 database at hackerswithstyle.se,
 like the "Assembly 64" search of the Ultimate)
-- Search by name, group, category, file type, repository (CSDb, Gamebase64,
-  HVSC, OneLoad64 and others) and year, plus any further AQL, in pages of 100
-  results. Select a result to list its files.
+- The same search form as the Ultimate: name, group, handle and event, plus
+  the filter lists the server supplies (category, subcategory, repository such
+  as CSDb, Gamebase64, HVSC or OneLoad64, file type, rating, year, latest
+  additions, sort by and order), plus any further AQL, in pages of 100
+  results with group, year, rating, category and date updated. Select a result
+  to list its files.
 - Double-click a file (Run on the C64): a `.prg` runs as with the C64 tab's
   Run, a disk image opens its directory to pick a PRG, a `.crt` goes in over
   the USB download port, a `.sid` plays in the SID player. Save to PC, or Save
