@@ -6,6 +6,7 @@ variable). Layout:
     backups/index.json  one entry per backup
     history.jsonl       one line per action
     settings.json
+    slot_list.json      the last slot list read from the cartridge, with its time
 """
 import datetime
 import hashlib
@@ -36,6 +37,7 @@ class Store:
         self.index_path = os.path.join(self.backup_dir, 'index.json')
         self.history_path = os.path.join(self.root, 'history.jsonl')
         self.settings_path = os.path.join(self.root, 'settings.json')
+        self.slot_list_path = os.path.join(self.root, 'slot_list.json')
         self.settings = self._load(self.settings_path, {
             'auto_backup': True,       # back up a slot before writing it
             'restart_after_read': True,
@@ -60,6 +62,30 @@ class Store:
 
     def save_settings(self):
         self._save(self.settings_path, self.settings)
+
+    # --- slot list ----------------------------------------------------------------------
+    def save_slot_list(self, slots, fps):
+        """The last slot list (coreinfo per slot, None = empty) and when it was updated."""
+        out = []
+        for info in slots:
+            if info is not None:
+                info = dict(info, magic=info['magic'].decode('latin-1'))
+            out.append(info)
+        updated = now()
+        self._save(self.slot_list_path, {'updated': updated, 'slots': out, 'fps': list(fps)})
+        return updated
+
+    def load_slot_list(self):
+        """(slots, fps, updated) as saved, or None."""
+        d = self._load(self.slot_list_path, None)
+        try:
+            slots = [dict(i, magic=i['magic'].encode('latin-1')) if i else None for i in d['slots']]
+            fps = list(d['fps'])
+            if len(slots) != 16 or len(fps) != 16:
+                return None
+            return slots, fps, d['updated']
+        except (TypeError, KeyError, AttributeError, ValueError):
+            return None
 
     # --- history ----------------------------------------------------------------------
     def log(self, action, ok=True, **detail):

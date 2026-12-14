@@ -350,6 +350,7 @@ another folder):
 | `library/*.rbf`, `*.rom` | library revisions, named by hash |
 | `library/index.json` | one entry per revision: core, menu name, SHA256, fingerprint, date, source, note |
 | `slot_state.json` | what each slot held when last seen, and when ChamGUI flashed it |
+| `slot_list.json` | the last slot list, shown at start-up with the time it was read or changed |
 | `history.jsonl` | one line per action |
 | `settings.json` | check boxes, folders and the Assembly64 client id |
 

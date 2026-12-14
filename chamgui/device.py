@@ -93,8 +93,10 @@ class Device:
                     detail = traceback.format_exc(limit=3)
                 else:
                     detail = ''
-                # a USB error usually means the cartridge went away: reconnect next time
-                if not isinstance(e, ChacoError) or 'timeout' in str(e) or 'no Chameleon' in str(e):
+                # Reopen the connection after any failure. When the cable is pulled and put
+                # back, the old handle fails with 'USB write failed' (not only a timeout),
+                # and reusing it kept failing; a fresh open also drops stale replies.
+                if self.ch is not None:
                     self._drop()
                 self._post('error', job, str(e), detail)
             finally:

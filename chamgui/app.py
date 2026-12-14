@@ -43,6 +43,13 @@ class App:
         self.changed = set()              # slots whose content changed since the scan before
         self.slots = [None] * 16          # coreinfo per slot (None = empty/unknown)
         self.slots_read = False
+        self.slots_saved = None           # time of the saved slot list shown (None = read this session)
+        self.slots_updated = None         # when the slot list was last read or changed
+        saved = self.store.load_slot_list()
+        if saved:
+            self.slots, self.slot_fps, self.slots_updated = saved
+            self.slots_read = True
+            self.slots_saved = self.slots_updated
         self.info = None
         self.dnd = tkinterdnd2
         root.title(APP)
@@ -120,6 +127,8 @@ class App:
             (None, None),
             ('Full check...', self.full_check_selected),
         ])
+        self.slot_list_var = tk.StringVar()
+        ttk.Label(f, textvariable=self.slot_list_var, foreground='#555').pack(anchor='w', pady=(4, 2))
         cols = ('slot', 'name', 'core', 'rom', 'ident', 'flashed', 'backup')
         self.slot_tv = ttk.Treeview(f, columns=cols, show='headings', height=16, selectmode='browse')
         for c, t, w, a in (('slot', 'Slot', 40, 'center'), ('name', 'Core name', 220, 'w'),
@@ -185,7 +194,23 @@ class App:
             txt += '  [changed since last scan]'
         return txt
 
+    def _slots_changed(self):
+        """The slot list was read or changed by this program: save it with the time."""
+        self.slots_saved = None
+        try:
+            self.slots_updated = self.store.save_slot_list(self.slots, self.slot_fps)
+        except OSError as e:
+            self.say(f'Could not save the slot list: {e}')
+
     def _fill_slots(self):
+        when = (self.slots_updated or '').replace('T', ' ')[:16]
+        if not self.slots_read:
+            self.slot_list_var.set('Slot list: not read yet (Read slot list)')
+        elif self.slots_saved:
+            self.slot_list_var.set(f'Slot list: saved list from {when}; '
+                                   'Read slot list to check the cartridge')
+        else:
+            self.slot_list_var.set(f'Slot list: updated {when}')
         latest = {}
         for e in self.store.backups():
             if e['kind'] == 'slot' and e.get('slot') is not None:
@@ -652,6 +677,7 @@ class App:
         def done(res):
             table, fps, restarted = res
             self.slots, self.slots_read, self.slot_fps = table, True, fps
+            self._slots_changed()
             names = [t['name'] if t else '' for t in table]
             self.changed = set(self.lib.record_scan(fps, names))
             for s in list(self.slot_exact):
@@ -909,6 +935,7 @@ class App:
             self.changed.discard(slot)
             if self.slots_read:
                 self.slots[slot] = library.slot_core_info(img)
+                self._slots_changed()
             self._fill_slots()
             self._fill_backups()
         self.run(f'Flashing slot {slot}', self._write_job(slot, img[:ln], f'flash {label}', start_after), done=done,
@@ -940,6 +967,7 @@ class App:
             self.changed.discard(s)
             if self.slots_read:
                 self.slots[s] = None
+                self._slots_changed()
             self._fill_slots()
             self._fill_backups()
 
@@ -1006,6 +1034,7 @@ class App:
             self.changed.discard(target)
             if self.slots_read:
                 self.slots[target] = library.slot_core_info(slot_data)
+                self._slots_changed()
             self._fill_slots()
             self._fill_backups()
         self.run(f'Restoring slot {target}', self._write_job(target, bytes(slot_data), f'restore {e["file"]}'),
