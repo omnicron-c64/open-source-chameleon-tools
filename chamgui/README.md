@@ -132,6 +132,52 @@ differences:
   running a program; it checks for READY instead. It has no CPU samples and no
   ROM copy, so Memory and Disassembly show RAM only.
 
+**SID player** (C64 port, Kawari cart core, C128 cart core in C64 mode)
+- Plays `.sid` tunes (PSID and RSID) on the C64: open a file, drop one on the
+  tab, or pick from a playlist folder (its `.sid` files, with subfolders).
+  Shows title, author, released, format and load range; a song selector
+  (starts at the tune's start song); Play, Stop, Previous and Next tune.
+- PSID: the tune goes into RAM at its load address with a small player stub
+  (about 160 bytes). The stub silences the SID (and a second or third SID the
+  header names), sets up a raster interrupt or the CIA 1 timer at 60 Hz as
+  the song's speed bit says, calls init with the song number and then play
+  once per interrupt, with `$01` set as the PSID rules ask when init or play
+  sit under BASIC or KERNAL ROM or I/O. A raster tune made for the other video
+  standard (a PAL tune on an NTSC C64 or the other way round) is played from
+  the CIA timer at its own frame rate, as SIDPlay64 does. A tune with play
+  address 0 installs its own interrupt. The stub goes into the free memory
+  the header names, else `$C000`, else the first free page from `$0800`; it is
+  started by typing `SYS` at READY, and it shows the tune on the C64 screen.
+  Stop asks the stub to silence the SID, restore the KERNAL (IOINIT, RESTOR,
+  CINT) and go back to READY.
+- RSID (and a PSID with play address 0): the stub calls init in the plain C64
+  the tune expects (`$01=$37`, interrupts on, as `SYS` would) and then only
+  idles in RAM, leaving `$01` alone: such inits often bank out the ROMs and
+  play from their own vector at `$FFFE`, so they must not return into BASIC.
+  A tune with the C64 BASIC flag is loaded as a BASIC program, its song number
+  goes into `$030C` and `RUN` is typed. Stop works the same way; tunes whose
+  init never returns, and BASIC tunes, are stopped by restarting the core.
+- With the HVSC song-length database (`Songlengths.md5`, Song lengths...) the
+  length of each song is shown, and "When a song ends" can go on to the next
+  song or the next tune of the playlist; without a known length it uses the
+  number of seconds you give.
+- By default the core is restarted before each tune (as on the C64 tab),
+  because tunes use zero page and other memory freely.
+
+**Assembly64** (searches the Assembly64 database at hackerswithstyle.se,
+like the "Assembly 64" search of the Ultimate)
+- Search by name, group, category, file type, repository (CSDb, Gamebase64,
+  HVSC, OneLoad64 and others) and year, plus any further AQL, in pages of 100
+  results. Select a result to list its files.
+- Double-click a file (Run on the C64): a `.prg` runs as with the C64 tab's
+  Run, a disk image opens its directory to pick a PRG, a `.crt` goes in over
+  the USB download port, a `.sid` plays in the SID player. Save to PC, or Save
+  to SD card (into a folder you name, with the core0 menu core running).
+- The service only answers client ids it knows. ChamGUI sends the one in the
+  Client id field (saved in the settings); the default is the id the Ultimate
+  Community Edition firmware uses (`config/server.json`). Downloads are kept in
+  memory while ChamGUI runs (the last 40).
+
 **Kawari** (the Kawari cart core, with the Chameleon in a real C64)
 - Status: the decoded debug window (CPU samples, `$01`, cartridge lines,
   turbo, real-bus flags and counters, dot-clock PLL, Kawari lock and relocks,
@@ -284,7 +330,7 @@ another folder):
 | `library/index.json` | one entry per revision: core, menu name, SHA256, fingerprint, date, source, note |
 | `slot_state.json` | what each slot held when last seen, and when ChamGUI flashed it |
 | `history.jsonl` | one line per action |
-| `settings.json` | the two check boxes |
+| `settings.json` | check boxes, folders and the Assembly64 client id |
 
 ## Code
 
@@ -298,6 +344,10 @@ another folder):
 | `kawaritab.py` | the Kawari tab |
 | `consoletab.py` | the Console tab |
 | `sdtab.py` | the SD card tab (core0 menu core) |
+| `sid.py` | `.sid` files, the PSID player stub (a tiny 6502 assembler), loading and stopping tunes, HVSC song lengths |
+| `sidtab.py` | the SID player tab |
+| `assembly64.py` | client for the Assembly64 API (search, presets, an item's files, download) |
+| `a64tab.py` | the Assembly64 tab |
 | `app.py` | the window |
 
 ## Tested
@@ -338,6 +388,23 @@ and write watches on a test loop (a write watch on an address that is only read
 not stopping), a read watch on `$DC0D` stopping in the C128 KERNAL IRQ handler,
 and a write watch set from the Monitor tab; in C64 mode (a C64 cartridge) an
 exec breakpoint in the cartridge and a step.
+
+The SID player on the Kawari cart core (PAL C64), each tune started from
+READY and stopped back to READY: PSID raster tunes at 50 Hz (Commando, Ghouls
+'n' Ghosts song 5, Bodyslam under the KERNAL, Ark Pandora with init under
+BASIC ROM, Licence to Kill filling `$C000-$CFFF` so the stub went to `$0800`),
+CIA-timed songs at 60 Hz (Lazy Jones songs 2-7, Split Personalities loading
+at `$07FC`), an NTSC raster tune (Sky Shark) played from the CIA timer at
+59.9 Hz, RSID tunes running their own interrupt with the ROMs banked out
+(Better Late Than Never, Antics Chip War) and through the KERNAL (Great Giana
+Sisters song 3); from the tab: restart, play, song change, auto-advance to the
+next song, play-call counter and Stop. The Assembly64 tab against the live
+service: filters, search with name, group, type, repository and year, an
+item's files, downloads (a 256 KB `.crt`, `.sid` files) and Play SID handing a
+tune to the SID player. Not yet tested: the C64 port and C128 cores for the
+SID player, a BASIC (RSID) tune, Save to SD card, and running a `.prg`, disk
+image or `.crt` from Assembly64 on the hardware (those go through the C64
+tab's own Run and Insert cartridge).
 
 ## Planned
 

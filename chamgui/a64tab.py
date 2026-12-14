@@ -1,0 +1,322 @@
+"""The Assembly64 tab: search the Assembly64 database like the Ultimate's "Assembly 64"
+menu, list an item's files and download them. A downloaded .prg, disk image or .crt
+runs on the C64 core through the C64 tab, a .sid plays in the SID player tab, and any
+file can be saved on the PC or (with the core0 menu core running) on the SD card."""
+import os
+import queue
+import threading
+import tkinter as tk
+from tkinter import filedialog, messagebox, simpledialog, ttk
+
+from . import assembly64, c64, c64tab
+from .device import chaco
+
+APP = 'ChamGUI'
+PAGE = 100
+
+
+def human(n):
+    return f'{n:,} bytes' if n < 10240 else f'{n / 1024:.0f} KB'
+
+
+class A64Tab:
+    def __init__(self, app, nb):
+        self.app, self.root = app, app.root
+        st = app.store.settings
+        self.results, self.files = [], []
+        self.query, self.offset = None, 0
+        self.item = None
+        self.cache = {}                  # (item id, category, file id) -> bytes
+        self.cats = {}
+        self.net = queue.Queue()
+        self.net_busy = False
+        f = ttk.Frame(nb, padding=8)
+        nb.add(f, text='Assembly64')
+        self.frame = f
+
+        form = ttk.Frame(f)
+        form.pack(fill='x')
+        self.v = {k: tk.StringVar(value='') for k in ('name', 'group', 'category', 'type', 'repo', 'year', 'aql')}
+        col = 0
+        for key, label, width in (('name', 'Name', 22), ('group', 'Group', 14)):
+            ttk.Label(form, text=label).grid(row=0, column=col, sticky='w')
+            e = ttk.Entry(form, textvariable=self.v[key], width=width)
+            e.grid(row=0, column=col + 1, sticky='w', padx=(2, 8))
+            e.bind('<Return>', lambda ev: self.search())
+            col += 2
+        self.combos = {}
+        for key, label, width in (('category', 'Category', 11), ('type', 'Type', 6), ('repo', 'Repository', 12)):
+            ttk.Label(form, text=label).grid(row=0, column=col, sticky='w')
+            cb = ttk.Combobox(form, textvariable=self.v[key], width=width, values=('',))
+            cb.grid(row=0, column=col + 1, sticky='w', padx=(2, 8))
+            self.combos[key] = cb
+            col += 2
+        ttk.Label(form, text='Year').grid(row=0, column=col, sticky='w')
+        ttk.Entry(form, textvariable=self.v['year'], width=6).grid(row=0, column=col + 1, sticky='w', padx=(2, 8))
+        ttk.Button(form, text='Search', command=self.search).grid(row=0, column=col + 2, padx=4)
+        adv = ttk.Frame(f)
+        adv.pack(fill='x', pady=(4, 6))
+        ttk.Label(adv, text='More AQL').pack(side='left')
+        e = ttk.Entry(adv, textvariable=self.v['aql'], width=40)
+        e.pack(side='left', padx=(2, 12))
+        e.bind('<Return>', lambda ev: self.search())
+        ttk.Label(adv, text='e.g. (rating:>=5) & (sort:year) & (order:desc)', foreground='#666').pack(side='left')
+        ttk.Label(adv, text='Client id').pack(side='left', padx=(20, 2))
+        self.client_id = tk.StringVar(value=st.get('a64_client_id', assembly64.DEFAULT_CLIENT_ID))
+        ce = ttk.Entry(adv, textvariable=self.client_id, width=10)
+        ce.pack(side='left')
+        ce.bind('<FocusOut>', lambda ev: self._save())
+
+        pan = ttk.PanedWindow(f, orient='vertical')
+        pan.pack(fill='both', expand=True)
+        top = ttk.Frame(pan)
+        pan.add(top, weight=3)
+        cols = ('group', 'year', 'released', 'cat')
+        self.rtv = ttk.Treeview(top, columns=cols, selectmode='browse')
+        self.rtv.heading('#0', text='Name', anchor='w')
+        self.rtv.column('#0', width=300)
+        for c, t, w in (('group', 'Group / author', 220), ('year', 'Year', 50), ('released', 'Released', 90),
+                        ('cat', 'Category', 150)):
+            self.rtv.heading(c, text=t, anchor='w')
+            self.rtv.column(c, width=w)
+        sb = ttk.Scrollbar(top, command=self.rtv.yview)
+        self.rtv.configure(yscrollcommand=sb.set)
+        self.rtv.pack(side='left', fill='both', expand=True)
+        sb.pack(side='right', fill='y')
+        self.rtv.bind('<<TreeviewSelect>>', self._item_selected)
+
+        bot = ttk.Frame(pan)
+        pan.add(bot, weight=2)
+        bar, self.btn = app._buttons(bot, [
+            ('More results', self.more), (None, None),
+            ('Run on the C64', self.run_file), ('Play SID', self.play_sid), (None, None),
+            ('Save to PC...', self.save_pc), ('Save to SD card...', self.save_sd)])
+        self.ftv = ttk.Treeview(bot, columns=('size',), selectmode='browse', height=6)
+        self.ftv.heading('#0', text='File', anchor='w')
+        self.ftv.heading('size', text='Size', anchor='e')
+        self.ftv.column('#0', width=420)
+        self.ftv.column('size', width=110, anchor='e')
+        self.ftv.pack(fill='both', expand=True)
+        self.ftv.bind('<Double-1>', lambda ev: self.run_file())
+        self.ftv.bind('<Return>', lambda ev: self.run_file())
+        self.info = tk.StringVar(value='Search the Assembly64 database (CSDb, Gamebase64, HVSC and more).')
+        ttk.Label(f, textvariable=self.info, foreground='#444').pack(anchor='w', pady=(4, 0))
+        ttk.Label(f, text='Double-click a file to run it: a .prg or a program on a disk image runs like the C64 '
+                         'tab\'s Run, a .crt goes in over the USB download port, a .sid plays in the SID player. '
+                         'Data from hackerswithstyle.se; ChamGUI sends the client id above.',
+                  foreground='#666', wraplength=1000, justify='left').pack(anchor='w')
+        nb.bind('<<NotebookTabChanged>>', self._tab_changed, add='+')
+        self._pump()
+
+    def _save(self):
+        self.app.store.settings['a64_client_id'] = self.client_id.get().strip() or assembly64.DEFAULT_CLIENT_ID
+        self.app.store.save_settings()
+
+    def client(self):
+        return assembly64.Assembly64(self.client_id.get().strip() or assembly64.DEFAULT_CLIENT_ID)
+
+    # ------------------------------------------------------- network (own thread) ---
+    def bg(self, label, fn, done):
+        """Run fn() off the GUI thread (network, not USB); done(result) on the GUI thread."""
+        if self.net_busy:
+            messagebox.showinfo(APP, 'Still waiting for Assembly64; try again in a moment.')
+            return
+        self.net_busy = True
+        self.info.set(label + '...')
+
+        def work():
+            try:
+                self.net.put((done, fn(), None))
+            except Exception as e:          # noqa: BLE001 - shown to the user
+                self.net.put((done, None, e))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _pump(self):
+        try:
+            while True:
+                done, res, err = self.net.get_nowait()
+                self.net_busy = False
+                if err:
+                    self.info.set(str(err))
+                    self.app.say(str(err))
+                    messagebox.showerror(APP, str(err))
+                else:
+                    done(res)
+        except queue.Empty:
+            pass
+        self.root.after(100, self._pump)
+
+    def _tab_changed(self, _ev):
+        if self.app.nb.select() == str(self.frame) and not self.cats and not self.net_busy:
+            self.load_presets()
+
+    def load_presets(self):
+        cl = self.client()
+
+        def done(res):
+            presets, cats = res
+            self.cats = cats
+            for p in presets:
+                key = {'category': 'category', 'type': 'type', 'repo': 'repo'}.get(p.get('type'))
+                if key:
+                    self.combos[key].configure(values=[''] + [v['aqlKey'] for v in p['values']])
+            self.info.set('Assembly64 ready: type a name and press Search.')
+        self.bg('Reading Assembly64 filters', lambda: (cl.presets(), cl.categories()), done)
+
+    # ------------------------------------------------------------------- search ---
+    def search(self):
+        v = {k: x.get() for k, x in self.v.items()}
+        q = assembly64.build_query(v['name'], v['group'], v['category'], v['repo'], v['type'], v['year'], v['aql'])
+        if not q:
+            messagebox.showinfo(APP, 'Type a name, a group or some AQL first.')
+            return
+        self._save()
+        self.query, self.offset = q, 0
+        self.results = []
+        self.rtv.delete(*self.rtv.get_children())
+        self.ftv.delete(*self.ftv.get_children())
+        self._fetch()
+
+    def more(self):
+        if self.query and len(self.results) == self.offset and self.offset:
+            self._fetch()
+        else:
+            messagebox.showinfo(APP, 'No more results.')
+
+    def _fetch(self):
+        cl, q, off = self.client(), self.query, self.offset
+        if not self.cats:
+            cats_fn = cl.categories
+        else:
+            cats_fn = lambda: self.cats      # noqa: E731
+
+        def done(res):
+            items, cats = res
+            self.cats = cats
+            for it in items:
+                i = len(self.results)
+                self.results.append(it)
+                who, h = it.get('group', ''), it.get('handle')
+                if h and h != who:
+                    who = f'{who} / {h}' if who else h
+                self.rtv.insert('', 'end', iid=str(i), text=it.get('name', '?'), values=(
+                    who, it.get('year') or '', it.get('released', ''), cats.get(it.get('category'), it.get('category'))))
+            self.offset = off + PAGE
+            more = ' (More results for the next page)' if len(items) == PAGE else ''
+            self.info.set(f'{len(self.results)} result(s) for {q}{more}')
+            self.app.history('assembly64 search', query=q, results=len(self.results))
+        self.bg('Searching Assembly64', lambda: (cl.search(q, off, PAGE), cats_fn()), done)
+
+    def _item_selected(self, _ev=None):
+        sel = self.rtv.selection()
+        if not sel:
+            return
+        it = self.results[int(sel[0])]
+        cl = self.client()
+
+        def done(files):
+            self.item, self.files = it, files
+            self.ftv.delete(*self.ftv.get_children())
+            first = None
+            for i, e in enumerate(files):
+                self.ftv.insert('', 'end', iid=str(i), text=e.get('path', '?'), values=(human(e.get('size', 0)),))
+                if first is None and e.get('path', '').lower().endswith(assembly64.RUNNABLE):
+                    first = str(i)
+            if first:
+                self.ftv.selection_set(first)
+            self.info.set(f'"{it.get("name")}": {len(files)} file(s).')
+        self.bg(f'Reading files of {it.get("name")}', lambda: cl.entries(it['id'], it['category']), done)
+
+    # ---------------------------------------------------------------- downloads ---
+    def _with_file(self, then):
+        """Download the selected file (cached) and call then(data, name)."""
+        sel = self.ftv.selection()
+        if not sel or not self.item:
+            messagebox.showinfo(APP, 'Select a search result and one of its files first.')
+            return
+        e = self.files[int(sel[0])]
+        it = self.item
+        key = (it['id'], it['category'], e['id'])
+        name = os.path.basename(e.get('path', 'file'))
+        if key in self.cache:
+            then(self.cache[key], name)
+            return
+        cl = self.client()
+
+        def done(data):
+            self.cache[key] = data
+            if len(self.cache) > 40:
+                self.cache.pop(next(iter(self.cache)))
+            self.info.set(f'Downloaded {name}, {human(len(data))}.')
+            self.app.history('assembly64 download', item=it.get('name'), file=name, size=len(data))
+            then(data, name)
+        self.bg(f'Downloading {name}', lambda: cl.download(it['id'], it['category'], e['id']), done)
+
+    def run_file(self):
+        def go(data, name):
+            low = name.lower()
+            tab = self.app.c64
+            if low.endswith('.sid'):
+                self._play(data, name)
+            elif low.endswith('.crt'):
+                tab.insert_crt(data, name)
+            elif low.endswith(c64tab.DISK_EXT):
+                try:
+                    disk = c64.DiskImage(data, name)
+                except ValueError as ex:
+                    messagebox.showerror(APP, str(ex))
+                    return
+                c64tab.DiskPicker(tab, disk, name)
+            elif low.endswith('.prg'):
+                tab.run_prg(data, name)
+            else:
+                messagebox.showinfo(APP, f'{name}: ChamGUI runs .prg, .d64, .d71, .d81, .crt and .sid files. '
+                                         'Save it instead.')
+        self._with_file(go)
+
+    def play_sid(self):
+        self._with_file(self._play)
+
+    def _play(self, data, name):
+        try:
+            self.app.sid.load_data(data, name)
+        except ValueError as ex:
+            messagebox.showerror(APP, str(ex))
+            return
+        self.app.nb.select(self.app.sid.frame)
+        self.app.sid.play()
+
+    def save_pc(self):
+        def go(data, name):
+            d = self.app.store.settings.get('a64_save_dir')
+            path = filedialog.asksaveasfilename(title='Save the file', initialfile=name, initialdir=d or None)
+            if path:
+                with open(path, 'wb') as fh:
+                    fh.write(data)
+                self.app.store.settings['a64_save_dir'] = os.path.dirname(path)
+                self.app.store.save_settings()
+                self.app.say(f'Saved {name} ({human(len(data))}) to {path}.')
+        self._with_file(go)
+
+    def save_sd(self):
+        def go(data, name):
+            folder = simpledialog.askstring(
+                APP, f'Save {name} on the SD card (needs the core0 menu core running).\n\nFolder on the card:',
+                initialvalue=self.app.store.settings.get('a64_sd_dir', '/'), parent=self.root)
+            if not folder:
+                return
+            folder = chaco.Core0FS.norm(folder.strip())
+            self.app.store.settings['a64_sd_dir'] = folder
+            self.app.store.save_settings()
+            path = folder.rstrip('/') + '/' + name
+
+            def job(ch, p):
+                fs = chaco.Core0FS(ch)
+                if folder != '/':
+                    fs.mkdir(folder, exist_ok=True)
+                fs.write_file(path, data, lambda d: p(d, len(data), f'Writing {name} to SD'))
+                return path
+            self.app.run(f'Saving {name} to SD', job, done=lambda pth: (
+                self.app.say(f'Saved {name} ({human(len(data))}) to SD {pth}.'),
+                self.app.history('sd upload', files=1, bytes=len(data), folder=folder, source='assembly64')))
+        self._with_file(go)

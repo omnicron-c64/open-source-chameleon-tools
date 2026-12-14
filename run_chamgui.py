@@ -17,7 +17,8 @@ def selftest(out):
     import hid
     import chaco
     import kwt_decode  # noqa: F401
-    from chamgui import app, c64, c64tab, consoletab, kawaritab, library, sdtab  # noqa: F401
+    from chamgui import (a64tab, app, assembly64, c64, c64tab, consoletab, kawaritab, library,  # noqa: F401
+                         sdtab, sid, sidtab)
     try:
         import tkinterdnd2  # noqa: F401
         dnd = 'yes'
