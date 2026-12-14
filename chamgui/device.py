@@ -18,6 +18,38 @@ SLOT_SIZE = chaco.SLOT_SIZE
 FLASH_SIZE = chaco.FLASH_SIZE
 CONFIG_OFFSET = chaco.CONFIG_OFFSET
 ChacoError = chaco.ChacoError
+SETTLE_S = 8.0                      # how long a fresh connection may take to answer
+
+
+class Chameleon(chaco.Chameleon):
+    """chaco.Chameleon that waits out the USB chip's busy time after a (re)connect.
+
+    When the cable is plugged in again, the chip reloads the running core, which
+    takes a few seconds; a command sent meanwhile gets no reply. So a fresh
+    connection first waits until the chip answers, and a core start that gets no
+    reply is sent once more."""
+
+    def __init__(self):
+        super().__init__()
+        end = time.monotonic() + SETTLE_S
+        while True:
+            try:
+                self.version()
+                break
+            except ChacoError:
+                if time.monotonic() > end:
+                    raise
+                self._drain()
+
+    def start_core(self, slot):
+        try:
+            return super().start_core(slot)
+        except ChacoError as e:
+            if 'timeout' not in str(e):
+                raise
+        time.sleep(1.0)
+        self._drain()
+        return super().start_core(slot)
 
 
 class Job:
@@ -37,6 +69,7 @@ class Device:
         self.user_jobs = 0              # queued or running jobs that are not background polls
         self.heavy_jobs = 0             # of those: flash, backup and other long jobs
         self.last_started = None        # slot this program last started (None = unknown)
+        self.conn_id = 0                # counts USB connections opened
         threading.Thread(target=self._run, daemon=True).start()
 
     # --- called from the GUI thread ------------------------------------------------
@@ -62,7 +95,8 @@ class Device:
 
     def _connect(self):
         if self.ch is None:
-            self.ch = chaco.Chameleon()
+            self.ch = Chameleon()
+            self.conn_id += 1
             self._post('connected')
         return self.ch
 

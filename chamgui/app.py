@@ -59,6 +59,7 @@ class App:
         root.after(POLL_MS, self._pump)
         root.after(300, self._poll_status)
         self._beat = 0
+        self._link_conn = None            # USB connection the core0 link last ticked on
         root.after(LINK_EVERY_MS, self._poll_link)
         self.say(f'{APP} ready. Data folder: {self.store.root}')
         if tkinterdnd2 is None:
@@ -516,6 +517,7 @@ class App:
                 if kind == 'connected':
                     self.say('Chameleon connected.')
                 elif kind == 'disconnected':
+                    self.say('Chameleon disconnected; reconnecting when it answers again.')
                     self.conn_var.set('Chameleon not connected')
                     self.info = None
                 elif kind == 'begin':
@@ -564,7 +566,9 @@ class App:
             on = bool(self.link_var.get())
 
             def job(ch, p, beat=self._beat):
-                r = hostlink.tick(ch, beat, on)
+                fresh = self._link_conn != self.dev.conn_id
+                self._link_conn = self.dev.conn_id
+                r = hostlink.tick(ch, beat, on, fresh)
                 if r and r.get('slot'):
                     r['size'] = ch.start_core(r['slot'])
                     self.dev.last_started = r['slot']
@@ -576,7 +580,10 @@ class App:
         if not r or 'asked' not in r:
             return
         slot = r['asked']
-        if r.get('slot'):
+        if r.get('stale'):
+            self.say(f'Ignored an old request from the core0 menu for slot {slot} '
+                     '(made while ChamGUI was not connected).')
+        elif r.get('slot'):
             name = self.slots[slot]['name'] if 0 <= slot < len(self.slots) and self.slots[slot] else ''
             self.say(f'The core0 menu asked for slot {slot}: started {name}'.rstrip() + '.')
             self.history('start', slot=slot, name=name, via='core0 menu')
