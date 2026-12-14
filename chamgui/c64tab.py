@@ -633,7 +633,8 @@ class C64Tab:
         if info['hw_name'] is None and not messagebox.askyesno(
                 APP, f"{label} is hardware {hw}. The core will probably not run it.\n\nSend it anyway?"):
             return
-        if info['c128'] and '128' not in self._slot_name() and not messagebox.askyesno(
+        running = self._slot_name()             # '' when the slot names have not been read
+        if info['c128'] and running and '128' not in running and not messagebox.askyesno(
                 APP, f'{label} is a C128 cartridge (external function ROM). Only the C128 core can use it, '
                      'and the running core does not look like the C128 core.\n\nSend it anyway?'):
             return

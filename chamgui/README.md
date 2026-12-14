@@ -424,9 +424,17 @@ Kill, Split Personalities, Ghouls 'n' Ghosts, Gazza 2, Enduro Racer, Lazer-Force
 played back to back, each at its rate and stopped to READY; the RSIDs Better
 Late Than Never, Antics Chip War and Great Giana Sisters; the BASIC RSID
 Telengard; and the SID tab (restart, songs, auto-advance, Stop). Not yet
-tested: Save to SD card, and running a `.prg`, disk
-image or `.crt` from Assembly64 on the hardware (those go through the C64
-tab's own Run and Insert cartridge).
+tested: Save to SD card and disk images from Assembly64.
+
+Assembly64 Run on the hardware (search, pick the file, Run): the C64 PRG
+1nvader and the cartridge Shelter, as Magic Desk and as EasyFlash, start on
+the C64 port core (slot 7) and the Kawari cart core (slot 13); on Kawari the
+Magic Desk Shelter stops at its title screen (a bitmap, waiting for SPACE or
+fire). On the C128 cart core (slot 15): the C128 PRG LogiTrumps VS Joy runs in
+C128 mode, 1nvader runs after GO64, and the Magic Desk Shelter starts in C64
+mode. The only C128 cartridge on Assembly64, C128 Device Manager 1.99 (a
+1541 Ultimate II tool, hardware type 1 in its header), is sent and attached
+but crashes the C128, also with the type set to 0.
 
 ## Planned
 
