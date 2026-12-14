@@ -212,17 +212,18 @@ def build_stub(org, sid, song, pal=True):
     _silence(a, 'sil1', sid)
     mode, t = sid.timing(song, pal)
     if own_irq:
-        if mode == 'cia':
+        if mode == 'cia':                       # the timer value first: a multispeed init may change it
             a.b(LDA_I, t & 0xFF); a.op_abs(STA, 0xDC04)                     # noqa: E702
             a.b(LDA_I, t >> 8); a.op_abs(STA, 0xDC05)                       # noqa: E702
-            a.b(LDA_I, 0x81); a.op_abs(STA, 0xDC0D)                         # noqa: E702
-            a.b(LDA_I, 0x11); a.op_abs(STA, 0xDC0E)                         # noqa: E702
-        else:
-            a.b(LDA_I, 0x1B); a.op_abs(STA, 0xD011)                         # noqa: E702 line < 256
-            a.b(LDA_I, 0x30); a.op_abs(STA, 0xD012)                         # noqa: E702
-            a.b(LDA_I, 0x01); a.op_abs(STA, 0xD01A)                         # noqa: E702
         a.imm_lo(LDA_I, 'irq'); a.op_abs(STA, 0x0314)                       # noqa: E702
         a.imm_hi(LDA_I, 'irq'); a.op_abs(STA, 0x0315)                       # noqa: E702
+        if sid.end <= 0xFFFA:
+            # interrupts while init or play run with the KERNAL banked out ($01=$35) come through
+            # the RAM vectors: point them at the stub (as libsidplayfp's driver does)
+            a.imm_lo(LDA_I, 'irqram'); a.op_abs(STA, 0xFFFE)                # noqa: E702
+            a.imm_hi(LDA_I, 'irqram'); a.op_abs(STA, 0xFFFF)                # noqa: E702
+            a.imm_lo(LDA_I, 'nmi'); a.op_abs(STA, 0xFFFA)                   # noqa: E702
+            a.imm_hi(LDA_I, 'nmi'); a.op_abs(STA, 0xFFFB)                   # noqa: E702
     a.b(LDA_I, 3); a.op_abs(STA, org + STUB_STATE)                          # noqa: E702 init running
     a.b(LDA_I, bank_for(sid.init) if own_irq else 0x37); a.b(0x85, 0x01)    # noqa: E702 STA $01
     if not own_irq:
@@ -231,6 +232,15 @@ def build_stub(org, sid, song, pal=True):
     a.op_abs(JSR, sid.init)
     if own_irq:
         a.b(LDA_I, 0x37); a.b(0x85, 0x01)                                   # noqa: E702
+        # only now our interrupt: play must not run before init has finished
+        if mode == 'cia':
+            a.b(LDA_I, 0x81); a.op_abs(STA, 0xDC0D)                         # noqa: E702
+            a.b(LDA_I, 0x11); a.op_abs(STA, 0xDC0E)                         # noqa: E702
+        else:
+            a.b(LDA_I, 0x1B); a.op_abs(STA, 0xD011)                         # noqa: E702 line < 256
+            a.b(LDA_I, 0x30); a.op_abs(STA, 0xD012)                         # noqa: E702
+            a.b(LDA_I, 0xFF); a.op_abs(STA, 0xD019)                         # noqa: E702
+            a.b(LDA_I, 0x01); a.op_abs(STA, 0xD01A)                         # noqa: E702
     a.b(LDA_I, 1); a.op_abs(STA, org + STUB_STATE)                          # noqa: E702 init returned
     a.b(CLI)
     a.label('main')
@@ -242,24 +252,28 @@ def build_stub(org, sid, song, pal=True):
     a.b(LDA_I, 0); a.op_abs(STA, 0xD01A)                                    # noqa: E702
     a.b(LDA_I, 0xFF); a.op_abs(STA, 0xD019)                                 # noqa: E702
     _silence(a, 'sil2', sid)
-    a.op_abs(JSR, 0xFF84)                                                   # IOINIT: CIAs as at reset
-    a.op_abs(JSR, 0xFF8A)                                                   # RESTOR: KERNAL vectors
-    a.op_abs(JSR, 0xFF81)                                                   # CINT: screen and VIC
     a.b(LDA_I, 2); a.op_abs(STA, org + STUB_STATE)                          # noqa: E702
-    a.b(CLI)
-    a.op_abs(JMPI, 0xA002)                                                  # BASIC warm start
+    # The tune may have used zero page and $0200-$03FF (the PSID rules allow it), so a BASIC
+    # warm start can leave a broken BASIC behind: reset through the KERNAL instead, as a
+    # restart would (RAM above $0400 is kept, the stub included).
+    a.op_abs(JMPI, 0xFFFC)
     if own_irq:
-        a.label('irq')
+        a.label('irqram')                       # via $FFFE: push A X Y as the KERNAL's $FF48 does
+        a.b(PHA, 0x8A, PHA, 0x98, PHA)                                      # PHA TXA PHA TYA PHA
+        a.label('irq')                          # via $0314 (KERNAL) or from irqram
         a.b(0xA5, 0x01, PHA)                                                # LDA $01, PHA
-        a.b(LDA_I, bank_for(sid.play)); a.b(0x85, 0x01)                     # noqa: E702
-        a.op_abs(JSR, sid.play)
-        a.b(PLA); a.b(0x85, 0x01)                                           # noqa: E702
+        a.b(LDA_I, 0x35); a.b(0x85, 0x01)                                   # noqa: E702 I/O in to acknowledge
         if mode == 'cia':
             a.op_abs(LDA, 0xDC0D)
         else:
             a.b(LDA_I, 0xFF); a.op_abs(STA, 0xD019)                         # noqa: E702
+        a.b(LDA_I, bank_for(sid.play)); a.b(0x85, 0x01)                     # noqa: E702
+        a.op_abs(JSR, sid.play)
+        a.b(PLA); a.b(0x85, 0x01)                                           # noqa: E702
         a.op_abs(INC, org + STUB_COUNT)
-        a.op_abs(JMP, 0xEA81)                                               # pull Y X A, RTI
+        a.b(PLA, 0xA8, PLA, 0xAA, PLA)                                      # PLA TAY PLA TAX PLA
+        a.label('nmi')
+        a.b(0x40)                                                           # RTI (also the NMI handler)
     return a.done()
 
 
@@ -373,7 +387,7 @@ def stop(ch, org, timeout=2.0):
     while time.time() < end:
         seen = seen + 1 if ch.read_mem(org + STUB_STATE, 1)[0] == 2 else 0
         if seen >= 2:
-            return True
+            return c64.wait_ready(ch, 5)        # the stub resets through $FFFC: wait for READY
         time.sleep(0.1)
     return False
 

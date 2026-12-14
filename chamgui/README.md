@@ -157,8 +157,11 @@ differences:
   address 0 installs its own interrupt. The stub goes into the free memory
   the header names, else `$C000`, else the first free page from `$0800`; it is
   started by typing `SYS` at READY, and it shows the tune on the C64 screen.
-  Stop asks the stub to silence the SID, restore the KERNAL (IOINIT, RESTOR,
-  CINT) and go back to READY.
+  The stub also points the RAM vectors at `$FFFE`/`$FFFA` at itself, so tunes
+  that bank out the KERNAL keep playing, and only starts its interrupt once
+  init has returned. Stop asks the stub to silence the SID and reset the C64
+  through the KERNAL (a tune may use zero page and `$0200`-`$03FF`, which a
+  BASIC warm start would trip over); RAM from `$0400` is kept.
 - RSID (and a PSID with play address 0): the stub calls init in the plain C64
   the tune expects (`$01=$37`, interrupts on, as `SYS` would) and then only
   idles in RAM, leaving `$01` alone: such inits often bank out the ROMs and
@@ -415,7 +418,13 @@ port and monitor): Screen "auto" in C128 mode (40 columns from `$0400`, then 80
 columns from the VDC RAM copy after ESC X), a C64 BASIC program run from C128
 mode (GO64), a C128 BASIC program run from C64 mode (restart into C128 mode),
 and the SID player started in C128 mode (GO64, then Commando at 50 Hz and Stop
-back to READY). Not yet tested: the C64 port core for the SID player, a BASIC (RSID) tune, Save to SD card, and running a `.prg`, disk
+back to READY). On the C64 port core (slot 7, with the monitor): 11
+PSID tunes (Commando, Lazy Jones, Sky Shark, Bodyslam, Ark Pandora, Licence to
+Kill, Split Personalities, Ghouls 'n' Ghosts, Gazza 2, Enduro Racer, Lazer-Force)
+played back to back, each at its rate and stopped to READY; the RSIDs Better
+Late Than Never, Antics Chip War and Great Giana Sisters; the BASIC RSID
+Telengard; and the SID tab (restart, songs, auto-advance, Stop). Not yet
+tested: Save to SD card, and running a `.prg`, disk
 image or `.crt` from Assembly64 on the hardware (those go through the C64
 tab's own Run and Insert cartridge).
 
