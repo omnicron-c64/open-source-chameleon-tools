@@ -106,6 +106,19 @@ class Chameleon:
             time.sleep(pre_sleep)
         return self.recv(timeout_ms)
 
+    def xfer_expect(self, cmd, ctrl=0, data=b'', head=None, timeout_ms=2000):
+        """xfer for the memory commands: skip replies that do not start with head (default:
+        the command byte). On Windows every program with the Chameleon open receives every
+        reply, so another tool's status polls (F0h, 00h, 23h replies) can land in our queue;
+        taking one as our answer would leave every later reply one step behind."""
+        head = bytes([cmd]) if head is None else head
+        self.send(cmd, ctrl, data)
+        for _ in range(16):
+            r = self.recv(timeout_ms)
+            if r[:len(head)] == head:
+                return r
+        raise ChacoError(f'no reply to command {cmd:02x} (only replies to other commands)')
+
     # --- microcontroller commands ---------------------------------------------
     def version(self):
         """Returns (firmware, sd_card_detected). chacocmd: data[0]==0 means SD detected."""
@@ -166,27 +179,30 @@ class Chameleon:
 
     # --- memory of the running core --------------------------------------------
     def read_mem(self, addr, length, progress=None):
+        self._drain()                         # stale replies; see xfer_expect
         out = bytearray()
         while len(out) < length:
             n = min(32, length - len(out))
-            r = self.xfer(0x90, 0, (addr + len(out)).to_bytes(4, 'little'), timeout_ms=4000)
+            r = self.xfer_expect(0x90, 0, (addr + len(out)).to_bytes(4, 'little'), head=b'\x80\x20',
+                                 timeout_ms=4000)
             out += r[2:2 + n]
             if progress:
                 progress(len(out))
         return bytes(out)
 
     def write_mem(self, addr, data, progress=None):
-        self.xfer(0x92, 0, addr.to_bytes(4, 'little'), timeout_ms=2000)
+        self._drain()                         # see xfer_expect
+        self.xfer_expect(0x92, 0, addr.to_bytes(4, 'little'))
         done = 0
         try:
             while done < len(data):
                 chunk = data[done:done + 32]
-                self.xfer(0x93, len(chunk), chunk, timeout_ms=2000)
+                self.xfer_expect(0x93, len(chunk), chunk)
                 done += len(chunk)
                 if progress:
                     progress(done)
         finally:
-            self.xfer(0x9F, timeout_ms=2000)
+            self.xfer_expect(0x9F)
 
     # --- flash ------------------------------------------------------------------
     def _set_read_ptr(self, addr):
