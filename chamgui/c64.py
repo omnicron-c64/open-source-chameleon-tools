@@ -273,7 +273,7 @@ def wait_ready(ch, timeout=10.0):
 
 def type_keys(ch, text, c128=False):
     """Put up to 10 characters into the KERNAL keyboard buffer (C128 mode: $034A, count $D0)."""
-    b = text.encode('ascii')
+    b = text.encode('latin-1')
     if len(b) > 10:
         raise ValueError('the keyboard buffer holds 10 characters')
     ch.write_mem(0x034A if c128 else 0x0277, b)
@@ -639,3 +639,35 @@ def send_file(ch, index, data, progress=None):
 
 def detach_cartridge(ch):
     ch.write_mem(DOWNLOAD + 2, b'\0')
+
+
+# ================================================================= USB disk ===
+def type_text(ch, text, c128=False, timeout=5.0):
+    """Type any length of text: 10 characters at a time, each part after the
+    KERNAL has taken the previous one from the keyboard buffer."""
+    count = 0x00D0 if c128 else 0x00C6
+    for i in range(0, len(text), 10):
+        end = time.time() + timeout
+        while ch.read_mem(count, 1)[0]:
+            if time.time() > end:
+                raise TimeoutError('the C64 is not reading the keyboard buffer')
+            time.sleep(0.05)
+        type_keys(ch, text[i:i + 10], c128)
+
+
+def wait_load(ch, c128=False, timeout=300.0, poll=None):
+    """After LOAD was typed: wait until BASIC is back at READY (the CPU first leaves the
+    key loop while the drive works). Returns the seconds taken, or None on timeout."""
+    ready = c128_at_ready if c128 else at_ready
+    t0 = time.time()
+    left = False
+    while time.time() - t0 < timeout:
+        r = ready(ch)
+        if not r:
+            left = True
+        elif left or time.time() - t0 > 3:
+            return time.time() - t0
+        if poll:
+            poll(time.time() - t0)
+        time.sleep(0.5)
+    return None

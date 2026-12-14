@@ -282,6 +282,8 @@ class A64Tab:
                 self._play(data, name)
             elif low.endswith('.crt'):
                 tab.insert_crt(data, name)
+            elif low.endswith('.g64'):
+                tab.mount_data(data, name)
             elif low.endswith(c64tab.DISK_EXT):
                 try:
                     disk = c64.DiskImage(data, name)
@@ -292,7 +294,7 @@ class A64Tab:
             elif low.endswith('.prg'):
                 tab.run_prg(data, name)
             else:
-                messagebox.showinfo(APP, f'{name}: ChamGUI runs .prg, .d64, .d71, .d81, .crt and .sid files. '
+                messagebox.showinfo(APP, f'{name}: ChamGUI runs .prg, .d64, .d71, .d81, .g64, .crt and .sid files. '
                                          'Save it instead.')
         self._with_file(go)
 

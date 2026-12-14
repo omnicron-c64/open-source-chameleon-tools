@@ -734,61 +734,96 @@ def disk_wait(ch, base, want_mounted, timeout=3.0):
     raise ChacoError('the drive did not take the command (is it busy? drive switched off in the OSD?)')
 
 
-def disk_command(ch, args, prog):
+def disk_state(ch):
+    """(register base, registers) of the core's USB disk, or None when the core has none."""
+    try:
+        return disk_regs(ch)
+    except ChacoError:
+        return None
+
+
+def disk_modified(r):
+    """A USB image is mounted and the drive has written to it since the last save."""
+    return r[0] & 0x41 == 0x41 and bool(r[0] & 2)
+
+
+def disk_mount(ch, data, read_only=False, discard=False, verify=False, progress=None):
+    """Upload an image to SDRAM and give it to the drive. Returns (kind, seconds, registers)."""
     base, r = disk_regs(ch)
-    reg = lambda off, data: ch.write_mem(DEBUG_BASE + base + off, bytes(data))
+    reg = lambda off, d: ch.write_mem(DEBUG_BASE + base + off, bytes(d))
+    kind, flags = disk_type(data)
+    if len(data) > DISK_WINDOW:
+        raise ChacoError(f'{len(data)} bytes is larger than the {DISK_WINDOW // 1024} KB image window')
+    if flags & 2 and base != 0x8B0:
+        raise ChacoError('a .d71 needs the 1571 of the C128 core')
+    if disk_modified(r) and not discard:
+        raise ChacoError('the mounted USB disk was modified: save it first, or discard the changes')
+    if r[0] & 0x41 == 0x41:
+        reg(0, [2])                                  # eject before the image changes under the drive
+        disk_wait(ch, base, False)
+    t0 = time.time()
+    ch.write_mem(DISK_IMAGE_ADDR, data, progress)
+    dt = time.time() - t0
+    if verify and ch.read_mem(DISK_IMAGE_ADDR, len(data)) != data:
+        raise ChacoError('VERIFY FAILED: the image in SDRAM differs; not mounted')
+    if read_only:
+        flags |= 4
+    n = len(data)
+    reg(1, [flags, n & 0xFF, n >> 8 & 0xFF, n >> 16 & 0xFF])
+    reg(0, [1])
+    return kind, dt, disk_wait(ch, base, True)
+
+
+def disk_eject(ch, discard=False):
+    base, r = disk_regs(ch)
+    if disk_modified(r) and not discard:
+        raise ChacoError('the USB disk was modified: save it first, or discard the changes')
+    ch.write_mem(DEBUG_BASE + base, bytes([2]))
+    return disk_wait(ch, base, False)
+
+
+def disk_read(ch, progress=None, note=None):
+    """The mounted image as the drive has it now. Returns (data, complete); complete is False
+    when the drive kept writing during three reads (it then stays marked modified)."""
+    base, r = disk_regs(ch)
+    if r[0] & 0x41 != 0x41:
+        raise ChacoError('no USB disk is mounted')
+    n = r[2] | r[3] << 8 | r[4] << 16
+    # Clear "modified" before reading: a drive write during the read sets it again,
+    # and then the image is read once more so the file has every write.
+    for attempt in range(3):
+        ch.write_mem(DEBUG_BASE + base, bytes([3]))
+        data = ch.read_mem(DISK_IMAGE_ADDR, n, progress)
+        time.sleep(0.2)                              # a block write in flight sets the flag at its end
+        if not ch.read_mem(DEBUG_BASE + base, 16)[0] & 2:
+            return data, True
+        if note:
+            note('the drive wrote during the read; reading again...')
+    return data, False
+
+
+def disk_command(ch, args, prog):
     a = args.diskcmd
-    modified = r[0] & 0x41 == 0x41 and r[0] & 2
     if a == 'status':
-        print(disk_status_text(r))
+        print(disk_status_text(disk_regs(ch)[1]))
     elif a == 'mount':
         data = open(args.file, 'rb').read()
-        kind, flags = disk_type(data)
-        if len(data) > DISK_WINDOW:
-            raise ChacoError(f'{len(data)} bytes is larger than the {DISK_WINDOW // 1024} KB image window')
-        if flags & 2 and base != 0x8B0:
-            raise ChacoError('a .d71 needs the 1571 of the C128 core')
-        if modified and not args.discard:
-            raise ChacoError('the mounted USB disk was modified: "disk save FILE" first, or add --discard')
-        if r[0] & 0x41 == 0x41:
-            reg(0, [2])                                  # eject before the image changes under the drive
-            disk_wait(ch, base, False)
-        t0 = time.time()
-        ch.write_mem(DISK_IMAGE_ADDR, data, prog(f'Uploading {os.path.basename(args.file)}', len(data)))
-        dt = time.time() - t0
-        if args.verify and ch.read_mem(DISK_IMAGE_ADDR, len(data), prog('Verifying', len(data))) != data:
-            raise ChacoError('VERIFY FAILED: the image in SDRAM differs; not mounted')
-        if args.ro:
-            flags |= 4
-        n = len(data)
-        reg(1, [flags, n & 0xFF, n >> 8 & 0xFF, n >> 16 & 0xFF])
-        reg(0, [1])
-        r = disk_wait(ch, base, True)
-        log(f"mounted '{os.path.basename(args.file)}' ({kind}) in {dt:.1f} s ({n / 1024 / max(dt, 0.001):.1f} KB/s)")
+        kind, dt, r = disk_mount(ch, data, args.ro, args.discard, args.verify,
+                                 prog(f'Uploading {os.path.basename(args.file)}', len(data)))
+        log(f"mounted '{os.path.basename(args.file)}' ({kind}) in {dt:.1f} s "
+            f"({len(data) / 1024 / max(dt, 0.001):.1f} KB/s)")
         print(disk_status_text(r))
     elif a == 'eject':
-        if modified and not args.discard:
-            raise ChacoError('the USB disk was modified: "disk save FILE" first, or add --discard')
-        reg(0, [2])
-        print(disk_status_text(disk_wait(ch, base, False)))
+        print(disk_status_text(disk_eject(ch, args.discard)))
     elif a == 'save':
-        if r[0] & 0x41 != 0x41:
-            raise ChacoError('no USB disk is mounted')
+        base, r = disk_regs(ch)
         n = r[2] | r[3] << 8 | r[4] << 16
-        # Clear "modified" before reading: a drive write during the read sets it again,
-        # and then the image is read once more so the file has every write.
-        for attempt in range(3):
-            reg(0, [3])
-            data = ch.read_mem(DISK_IMAGE_ADDR, n, prog('Reading', n))
-            time.sleep(0.2)                              # a block write in flight sets the flag at its end
-            if not ch.read_mem(DEBUG_BASE + base, 16)[0] & 2:
-                break
-            log('the drive wrote during the read; reading again...')
-        else:
+        data, complete = disk_read(ch, prog('Reading', n) if r[0] & 0x41 == 0x41 else None, log)
+        if not complete:
             log('warning: the drive kept writing; the file may miss its last writes (still marked modified)')
         with open(args.file, 'wb') as f:
             f.write(data)
-        log(f"saved '{args.file}' ({n} bytes)")
+        log(f"saved '{args.file}' ({len(data)} bytes)")
 
 
 def main(argv=None):

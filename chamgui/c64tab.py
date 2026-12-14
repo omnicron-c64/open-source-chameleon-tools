@@ -7,10 +7,11 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
 from . import c64
-from .device import ChacoError
+from .device import ChacoError, chaco
 
 APP = 'ChamGUI'
 DISK_EXT = ('.d64', '.d71', '.d81')
+MOUNT_EXT = ('.d64', '.d71', '.g64')        # images the USB disk can serve
 C64_BG, C64_FG = '#4040e0', '#a0a0ff'
 
 
@@ -40,6 +41,7 @@ class C64Tab:
         self.reset_first = tk.BooleanVar(value=app.store.settings.get('c64_reset_first', True))
         ttk.Checkbutton(bar, text='Reset the C64 before running', variable=self.reset_first,
                         command=self._save).pack(side='left', padx=12)
+        self._build_disk(f)
         self.status = tk.StringVar(value='Works with C64 cores that show C64 RAM over USB (C64 port, Kawari, '
                                          'and the OEM core once its menu is left). Press Check.')
         ttk.Label(f, textvariable=self.status, foreground='#444').pack(anchor='w', pady=(0, 6))
@@ -62,8 +64,223 @@ class C64Tab:
         ttk.Label(f, text=hint, foreground='#555', wraplength=1000, justify='left').pack(anchor='w', pady=(4, 0))
         self._tick()
 
+    # ------------------------------------------------------------------ USB disk ---
+    def _build_disk(self, f):
+        row = ttk.Frame(f)
+        row.pack(fill='x', pady=(0, 6))
+        ttk.Label(row, text='USB disk (drive 8):').pack(side='left')
+        ttk.Button(row, text='Mount image...', command=self.mount_disk).pack(side='left', padx=(6, 4))
+        ttk.Button(row, text='Eject', command=self.eject_disk).pack(side='left', padx=(0, 4))
+        ttk.Button(row, text='Save image...', command=self.save_disk).pack(side='left', padx=(0, 4))
+        ttk.Button(row, text='LOAD"$"', command=lambda: self.load_from_disk('$')).pack(side='left', padx=(0, 4))
+        self.disk_ro = tk.BooleanVar(value=self.app.store.settings.get('disk_read_only', False))
+        ttk.Checkbutton(row, text='Read-only', variable=self.disk_ro, command=self._save).pack(side='left', padx=8)
+        self.disk_var = tk.StringVar(value='Needs a core built with the USB disk (C64 port, Kawari, C128).')
+        ttk.Label(row, textvariable=self.disk_var, foreground='#444').pack(side='left', padx=8)
+        self.disk_file = None          # (label, path or None) of the image last mounted from ChamGUI
+        self.disk_regs = None
+        self.disk_next = 0
+
+    def _disk_text(self, r):
+        if r is None:
+            return 'The running core has no USB disk (OSD drive only).'
+        st = r[0]
+        if not st & 0x40:
+            return 'The drive uses the OSD image; mount one here to take it over.'
+        if not st & 1:
+            return 'Empty (ejected).'
+        name = self.disk_file[0] if self.disk_file else 'an image'
+        size = r[2] | r[3] << 8 | r[4] << 16
+        kind = 'G64' if st & 8 else chaco.DISK_SIZES.get(size, f'{size} bytes')
+        extra = [t for t, b in (('read-only', 0x20), ('MODIFIED: save it to keep the changes', 2)) if st & b]
+        return f'{name} ({kind})' + (', ' + ', '.join(extra) if extra else '')
+
+    def _disk_show(self, r):
+        self.disk_regs = r
+        self.disk_var.set(self._disk_text(r))
+
+    def disk_status(self, quiet=True):
+        self.run('Reading the USB disk state', lambda ch, p: chaco.disk_state(ch),
+                 done=lambda st: self._disk_show(st[1] if st else None), quiet=quiet)
+
+    def guarded(self, action):
+        """Run action() once a changed USB image is saved or given up (asks first).
+        Nothing changed, or no USB disk: action() runs at once."""
+        def check(ch, p):
+            st = chaco.disk_state(ch)
+            return st is not None and chaco.disk_modified(st[1])
+
+        def decide(modified):
+            later = lambda: self.root.after(100, action)     # once the check job has fully ended
+            if not modified:
+                later()
+                return
+            ans = messagebox.askyesnocancel(
+                APP, f'The drive has written to {self.disk_file[0] if self.disk_file else "the mounted image"}.'
+                     '\n\nSave the changed image first?\n(No throws the changes away.)', parent=self.root)
+            if ans is None:
+                return
+            if not ans:
+                later()
+                return
+            self.save_disk(then=later)
+        self.run('Checking the USB disk', check, done=decide, light=False)
+
+    def _save_path(self):
+        label, path = self.disk_file or ('disk.d64', None)
+        if path:
+            return filedialog.asksaveasfilename(parent=self.root, title='Save the USB disk image',
+                                                initialdir=os.path.dirname(path),
+                                                initialfile=os.path.basename(path))
+        return filedialog.asksaveasfilename(parent=self.root, title='Save the USB disk image',
+                                            initialfile=os.path.basename(label),
+                                            defaultextension=os.path.splitext(label)[1] or '.d64')
+
+    def _write_image(self, ch, path, p):
+        n = 0
+        st = chaco.disk_state(ch)
+        if st:
+            r = st[1]
+            n = r[2] | r[3] << 8 | r[4] << 16
+        data, complete = chaco.disk_read(ch, lambda d: p(d, n, 'Reading the disk image'))
+        with open(path, 'wb') as fh:
+            fh.write(data)
+        return len(data), complete
+
+    def mount_disk(self, path=None):
+        if not path:
+            path = filedialog.askopenfilename(title='Mount a disk image on drive 8',
+                                              filetypes=[('Disk images', '*.d64 *.d71 *.g64'), ('All files', '*.*')])
+        if not path:
+            return
+        try:
+            data = open(path, 'rb').read()
+        except OSError as e:
+            messagebox.showerror(APP, str(e))
+            return
+        self.mount_data(data, os.path.basename(path), path)
+
+    def mount_data(self, data, label, path=None, then=None):
+        """Mount an image on the USB disk; then(ch, p) runs in the same job afterwards."""
+        try:
+            kind, flags = chaco.disk_type(data)
+        except ChacoError as e:
+            messagebox.showerror(APP, f'{label}: {e}')
+            return
+        ro = bool(self.disk_ro.get())
+
+        def job(ch, p):
+            if chaco.disk_state(ch) is None:
+                raise ChacoError('the running core has no USB disk. It needs a build with the USB disk '
+                                 '(C64 port, Kawari or C128 core); otherwise mount the image from the OSD.')
+            kind, dt, r = chaco.disk_mount(ch, data, ro, True, False,
+                                           lambda d: p(d, len(data), f'Uploading {label}'))
+            self.disk_file = (label, path)
+            extra = then(ch, p) if then else None
+            st = chaco.disk_state(ch)
+            return kind, dt, st[1] if st else r, extra
+
+        def done(res):
+            kind, dt, r, extra = res
+            self._disk_show(r)
+            self.app.say(f'{label} ({kind}) mounted on drive 8 in {dt:.1f} s' + (', read-only' if ro else '')
+                         + '.' + (f' {extra}' if extra else ''))
+            self.app.history('mount disk', name=label, kind=kind, read_only=ro)
+        self.guarded(lambda: self.run(f'Mounting {label}', job, done=done, light=False))
+
+    def eject_disk(self):
+        def job(ch, p):
+            if chaco.disk_state(ch) is None:
+                raise ChacoError('the running core has no USB disk.')
+            r = chaco.disk_eject(ch, True)
+            self.disk_file = None
+            return r
+
+        def done(r):
+            self._disk_show(r)
+            self.app.say('USB disk ejected.')
+        self.guarded(lambda: self.run('Ejecting the USB disk', job, done=done, light=False))
+
+    def save_disk(self, then=None):
+        if self.disk_regs is not None and (self.disk_regs[0] & 0x41) != 0x41:
+            messagebox.showinfo(APP, 'No USB disk is mounted.')
+            return
+        path = self._save_path()
+        if not path:
+            return
+
+        def job(ch, p):
+            n, complete = self._write_image(ch, path, p)
+            st = chaco.disk_state(ch)
+            return n, complete, st[1] if st else None
+
+        def done(res):
+            n, complete, r = res
+            self._disk_show(r)
+            self.app.say(f'Disk image saved to {path} ({n} bytes)' + (
+                '.' if complete else '; the drive kept writing, so the last writes may be missing.'))
+            self.app.history('save disk', path=path, size=n, complete=complete)
+            if then:
+                self.root.after(100, then)
+        self.run('Saving the USB disk image', job, done=done, light=False)
+
+    def load_from_disk(self, name, load_addr=None, label=None):
+        """Type LOAD"name",8(,1) at the READY prompt, wait for it, then RUN a BASIC program."""
+        c64_basic = load_addr == 0x0801
+        run = load_addr in (0x0801, 0x1C01)
+        reset = bool(self.reset_first.get()) and name != '$'
+        slot = self._target_slot() if reset else None
+        if reset and slot is None:
+            return
+        if reset and self._is_oem(slot):
+            reset = False
+
+        def job(ch, p):
+            return self._load_job(ch, p, name, c64_basic, run, reset, slot, mounted=False)
+        self.run(f'Loading {label or name}', job, done=self._load_done, light=False)
+
+    def _load_job(self, ch, p, name, c64_basic, run, reset, slot, mounted):
+        """Runs in the job thread; mounted = the image was mounted in this job (after any reset
+        the core comes back without it, so a reset happens before the mount)."""
+        notes = []
+        if reset and not mounted:
+            ch.start_core(slot)
+            self.app.dev.last_started = slot
+            time.sleep(1.5)
+        mode = c64.wait_ready_any(ch, 20 if reset else 2)
+        if not mode:
+            raise ChacoError('the C64 is not at the READY prompt with its RAM visible over USB.')
+        st = chaco.disk_state(ch)
+        if not st or st[1][0] & 0x41 != 0x41:
+            raise ChacoError('no image is mounted on the USB disk.')
+        if c64_basic and mode == 'c128':
+            c64.go64(ch)
+            mode = 'c64'
+            notes.append('switched to C64 mode with GO64')
+        c128 = mode == 'c128'
+        cmd = f'LOAD"{name}",8' + ('' if name == '$' or c128 else ',1') + '\r'
+        c64.type_text(ch, cmd, c128)
+        secs = c64.wait_load(ch, c128, poll=lambda t: p(int(t), 0, f'LOAD"{name}" {int(t)} s'))
+        if secs is None:
+            raise ChacoError(f'LOAD"{name}" did not come back to READY within 5 minutes.')
+        if name == '$':
+            c64.type_text(ch, 'LIST\r', c128)
+            notes.append('listed the directory')
+        elif run:
+            c64.type_text(ch, 'RUN\r', c128)
+            notes.append('typed RUN')
+        else:
+            notes.append('not a BASIC program, so not started: use SYS')
+        return name, secs, notes
+
+    def _load_done(self, res):
+        name, secs, notes = res
+        self.app.say(f'LOAD"{name}" took {secs:.0f} s; ' + ', '.join(notes) + '.')
+        self.disk_status()
+
     def _save(self):
         self.app.store.settings['c64_reset_first'] = bool(self.reset_first.get())
+        self.app.store.settings['disk_read_only'] = bool(self.disk_ro.get())
         self.app.store.save_settings()
 
     # ------------------------------------------------------------------ widgets ---
@@ -443,7 +660,11 @@ class C64Tab:
         """Auto refresh for the screen and CPU views (skipped while something else runs)."""
         try:
             idle = self.app.dev.idle() and not self.app.dev.user_busy()
-            if idle and self.app.nb.select() == str(self.frame):
+            if idle and self.app.nb.select() == str(self.frame) and self.disk_regs is not None \
+                    and time.time() > self.disk_next:
+                self.disk_next = time.time() + 3
+                self.disk_status()
+            elif idle and self.app.nb.select() == str(self.frame):
                 if self.scr_auto.get():
                     self.read_screen(quiet=True)
                 elif self.cpu_auto.get():
@@ -458,7 +679,7 @@ class C64Tab:
         if not path:
             path = filedialog.askopenfilename(
                 title='Run a C64 program', filetypes=[('C64 programs, disks, cartridges',
-                                                       '*.prg *.d64 *.d71 *.d81 *.crt'),
+                                                       '*.prg *.d64 *.d71 *.d81 *.g64 *.crt'),
                                                       ('All files', '*.*')])
         if not path:
             return
@@ -469,13 +690,15 @@ class C64Tab:
             return
         if path.lower().endswith('.crt'):
             self.insert_crt(data, os.path.basename(path))
+        elif path.lower().endswith('.g64'):
+            self.mount_data(data, os.path.basename(path), path)
         elif path.lower().endswith(DISK_EXT):
             try:
                 disk = c64.DiskImage(data, os.path.basename(path))
             except ValueError as e:
                 messagebox.showerror(APP, str(e))
                 return
-            DiskPicker(self, disk, os.path.basename(path))
+            DiskPicker(self, disk, os.path.basename(path), path)
         else:
             self.run_prg(data, os.path.basename(path))
 
@@ -691,10 +914,12 @@ class C64Tab:
             vis = c64.c64_ram_visible(ch)
             pcs, port = c64.cpu_samples(ch)
             ready = c64.at_ready(ch) if vis else False
-            return vis, pcs, port, ready
+            disk = chaco.disk_state(ch)
+            return vis, pcs, port, ready, disk
 
         def done(res):
-            vis, pcs, port, ready = res
+            vis, pcs, port, ready, disk = res
+            self._disk_show(disk[1] if disk else None)
             if not vis:
                 self.status.set('C64 RAM is not visible over USB: no C64 core running, or it has no USB memory '
                                 'access, or (OEM core) its menu is still open: leave the menu to READY.')
@@ -936,8 +1161,8 @@ def region(a):
 class DiskPicker:
     """Directory of a disk image; double-click (or Run) a PRG to run it."""
 
-    def __init__(self, tab, disk, label):
-        self.tab, self.disk, self.label = tab, disk, label
+    def __init__(self, tab, disk, label, path=None):
+        self.tab, self.disk, self.label, self.path = tab, disk, label, path
         w = self.win = tk.Toplevel(tab.root)
         name, did = disk.disk_name()
         w.title(f'{label} - {disk.kind.upper()}')
@@ -966,8 +1191,16 @@ class DiskPicker:
         bar = ttk.Frame(w)
         bar.pack(fill='x', padx=8, pady=8)
         ttk.Button(bar, text='Run', command=self.go).pack(side='left')
+        mountable = disk.kind != 'd81'
+        ttk.Button(bar, text='Mount + LOAD', command=self.mount_load,
+                   state='normal' if mountable else 'disabled').pack(side='left', padx=(6, 0))
+        ttk.Button(bar, text='Mount only', command=self.mount_only,
+                   state='normal' if mountable else 'disabled').pack(side='left', padx=(6, 0))
         ttk.Button(bar, text='Save PRG as...', command=self.save).pack(side='left', padx=6)
         ttk.Button(bar, text='Close', command=w.destroy).pack(side='right')
+        ttk.Label(w, text='Run copies the PRG straight into memory (fast, one file only). Mount + LOAD puts '
+                          'the image on drive 8 and types LOAD, so loaders that read more files work.',
+                  foreground='#555', wraplength=500, justify='left').pack(anchor='w', padx=8, pady=(0, 8))
 
     def _selected(self):
         sel = self.tv.selection()
@@ -989,6 +1222,48 @@ class DiskPicker:
             e, data = r
             self.win.destroy()
             self.tab.run_prg(data, f'{self.label}: {e["name"]}')
+
+    def mount_only(self):
+        self.win.destroy()
+        self.tab.mount_data(self.disk.data, self.label, self.path)
+
+    def mount_load(self):
+        r = self._selected()
+        if not r:
+            return
+        e, data = r
+        name = e['name']
+        load = data[0] | data[1] << 8 if len(data) >= 2 else None
+        tab = self.tab
+        reset = bool(tab.reset_first.get())
+        slot = tab._target_slot() if reset else None
+        if reset and slot is None:
+            return
+        if reset and tab._is_oem(slot):
+            reset = False
+        self.win.destroy()
+
+        def then(ch, p):
+            name_, secs, notes = tab._load_job(ch, p, name, load == 0x0801, load in (0x0801, 0x1C01),
+                                               False, slot, mounted=True)
+            return f'LOAD"{name_}" took {secs:.0f} s; ' + ', '.join(notes) + '.'
+
+        def mount():
+            tab.mount_data(self.disk.data, self.label, self.path, then=then)
+        if not reset:
+            mount()
+            return
+        # a restart drops the mounted image: settle a changed one first; the mount
+        # then finds the drive empty and does not ask again
+
+        def restart(ch, p):
+            ch.start_core(slot)
+            tab.app.dev.last_started = slot
+            time.sleep(1.5)
+            if not c64.wait_ready_any(ch, 20):
+                raise ChacoError(f'slot {slot} did not reach READY with its RAM visible over USB.')
+        tab.guarded(lambda: tab.run(f'Resetting slot {slot}', restart,
+                                    done=lambda _: tab.root.after(100, mount), light=False))
 
     def save(self):
         r = self._selected()

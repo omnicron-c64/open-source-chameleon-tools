@@ -58,6 +58,7 @@ python chaco/chaco.py flashrbf 13 core.rbf --yes  flash a core
 | `dumpmem`, `readmem`, `writemem` | Memory of the running core, 32 bytes per USB packet (about 15 KB/s) |
 | `info`, `dumpflash`, `readslot`, `readimage` | Flash reads |
 | `eraseslot`, `flashslot`, `flashrbf`, `flashimage` | Flash writes (see below) |
+| `disk mount FILE [--ro] [--verify] [--discard]`, `disk eject`, `disk save FILE`, `disk status` | Cores built with the USB disk (C64 port, Kawari cart, C128 cart): put a `.d64`, `.g64` or (C128) `.d71` on drive 8 in place of the OSD image, take it out, write the image (with the drive's writes) back to a file. Mount and eject refuse while the drive has unsaved writes unless `--discard` is given. |
 | `debug`, `trace`, `busread`, `buswrite`, `pause`, `resume`, `keys`, `vram`, `kwt` | Kawari cart core only: live CPU samples and core health, real C64 bus trace and access, CPU pause, the real keyboard and joysticks, video RAM, bench results. See [docs/KAWARI-DEBUG.md](docs/KAWARI-DEBUG.md). |
 
 Addresses and lengths accept `0x` hex. `--noprogress` and `--debug` (print

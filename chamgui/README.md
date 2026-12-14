@@ -83,9 +83,20 @@ cart core and the OEM core)
   into RAM at its load address, the BASIC pointers are set as `LOAD` would set
   them, and `RUN` (BASIC at `$0801`) or `SYS <address>` is typed into the
   keyboard buffer. By default the core is restarted first and ChamGUI waits
-  for the READY prompt. The disk image itself is not mounted as a drive, so a
-  program that loads more files from the disk (a loader, a multi-part game)
-  will not find them: attach the image from the core's OSD instead.
+  for the READY prompt. Run copies one PRG only, so a program that loads more
+  files from the disk (a loader, a multi-part game) needs the image mounted:
+  use Mount + LOAD.
+- USB disk (cores built with the USB disk: the C64 port, the Kawari cart core
+  and the C128 cart core): Mount image puts a `.d64`, `.g64` or (C128 core)
+  `.d71` on drive 8 in place of the OSD image, Eject takes it out, Save image
+  writes the image back to a file with everything the drive wrote to it, and
+  `LOAD"$"` lists its directory. Read-only mounts refuse writes. The disk
+  directory window has Mount + LOAD (mount, type `LOAD"NAME",8,1`, wait for
+  READY, then `RUN` a BASIC program; restarts the core first when "Reset the
+  C64 before running" is ticked) and Mount only. Before an image changed by
+  the drive is replaced, ejected or lost to a restart, ChamGUI asks whether to
+  save it. A `.d81` cannot be mounted (the cores have no 1581). Mounting from
+  the OSD takes the drive back.
 - Cartridges (cores built with the USB download port, see below: the C64
   port, the Kawari cart core and the C128 cart core): Insert cartridge sends a
   `.crt` file (or drop it on the tab) and the machine restarts with it; Remove
@@ -365,7 +376,7 @@ another folder):
 | `store.py` | backups, index, history and settings |
 | `library.py` | build library, fingerprints, slot state |
 | `c64.py` | disk images, PRG loading and start, ROM view, CPU samples, 6502 disassembler |
-| `c64tab.py` | the C64 tab (with the profiler) and the disk directory window |
+| `c64tab.py` | the C64 tab (with the profiler and the USB disk), and the disk directory window |
 | `kawaritab.py` | the Kawari tab |
 | `consoletab.py` | the Console tab |
 | `sdtab.py` | the SD card tab (core0 menu core) |
@@ -450,7 +461,10 @@ mode. The only C128 cartridge on Assembly64, C128 Device Manager 1.99 (a
 but crashes the C128, also with the type set to 0. Disk images from Assembly64
 on the C64 port core: the single-file game Memory 64 (Blazon) runs from its
 `.d64`; Shelter's `.d64` LOADER starts and then waits for its STORY file from
-the drive, as expected with no image mounted. Save to SD card from Assembly64 (core0 menu core
+the drive, as expected with no image mounted. USB disk on the Kawari cart core (slot 13): Mount +
+LOAD after a restart loads and runs the 131-block Kawari Christmas film from its
+`.d64`; a mounted image lists with `LOAD"$"`, a SAVE from BASIC marks it
+modified, and Eject offers to save it first; the saved file holds the new file. Save to SD card from Assembly64 (core0 menu core
 v0.3, slot 2): a `.crt`, a `.d64` and a `.sid` written into a new folder read
 back identical.
 
