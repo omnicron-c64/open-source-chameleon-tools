@@ -15,7 +15,8 @@ file onto a slot. Without it, use the buttons.
 **Ready-made programs** are on the [releases page](https://github.com/omnicron-c64/open-source-chameleon-tools/releases):
 `ChamGUI.exe` (Windows), `ChamGUI-macos-x86_64.zip` / `ChamGUI-macos-arm64.zip`
 (Intel / Apple Silicon Macs; unsigned, so the first time right-click the app
-and choose Open) and `build_linux.sh`. To build them yourself:
+and choose Open) and `ChamGUI-source.zip` (for Linux: unzip it and run
+`sh chamgui/build_linux.sh`). To build them yourself:
 
 ```text
 powershell -ExecutionPolicy Bypass -File chamgui\build_windows.ps1   -> dist\ChamGUI.exe
