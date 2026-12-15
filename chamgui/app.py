@@ -60,6 +60,8 @@ class App:
         root.after(300, self._poll_status)
         self._beat = 0
         self._link_conn = None            # USB connection the core0 link last ticked on
+        self._link_seen = None            # (connection, core start) the core0 check last ran for
+        self._link_core0 = False          # whether the core0 menu was running then
         root.after(LINK_EVERY_MS, self._poll_link)
         self.say(f'{APP} ready. Data folder: {self.store.root}')
         if tkinterdnd2 is None:
@@ -561,14 +563,21 @@ class App:
     def _poll_link(self):
         """Tell a running core0 menu that ChamGUI is here, and start the slot it asks for
         (a core the menu starts itself with the USB cable in only gives a black screen)."""
-        if self.dev.ch is not None and self.dev.idle():     # the status poll does the connecting
+        ch_now = self.dev.ch
+        # Reading C64 RAM over USB disturbs the picture of a running program on some cores
+        # (seen on Kawari), so the RAM check runs once per connection and core start, and
+        # the heartbeat only goes on while that check found the core0 menu.
+        when = (self.dev.conn_id, ch_now.core_gen) if ch_now is not None else None
+        if ch_now is not None and self.dev.idle() and (self._link_core0 or when != self._link_seen):
             self._beat = (self._beat + 1) & 0xFF
             on = bool(self.link_var.get())
 
             def job(ch, p, beat=self._beat):
                 fresh = self._link_conn != self.dev.conn_id
                 self._link_conn = self.dev.conn_id
+                self._link_seen = (self.dev.conn_id, ch.core_gen)
                 r = hostlink.tick(ch, beat, on, fresh)
+                self._link_core0 = r is not None
                 if r and r.get('slot'):
                     r['size'] = ch.start_core(r['slot'])
                     self.dev.last_started = r['slot']

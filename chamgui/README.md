@@ -58,6 +58,10 @@ program can use the Chameleon's USB connection at a time.
   and ChamGUI starts it ("Start the slots the core0 menu asks for", on by
   default; slot 0 is refused). The mailbox bytes are described in `hostlink.py`.
   ChamGUI only writes them while the mailbox carries the `CORE0` signature.
+  To find out whether core0 runs it reads the start of C64 RAM once after each
+  connection and core start, and not again until the next one if another core
+  runs: on the Kawari core a USB read of C64 RAM shows as tearing in a running
+  program.
 
 **SD card** (for the core0 menu core, v0.3 or later)
 - Browses the SD card through the running core0 menu: folders, sizes, dates.

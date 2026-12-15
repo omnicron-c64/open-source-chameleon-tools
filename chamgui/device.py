@@ -41,7 +41,10 @@ class Chameleon(chaco.Chameleon):
                     raise
                 self._drain()
 
+    core_gen = 0        # counts core starts on this connection (the core0 link re-checks after one)
+
     def start_core(self, slot):
+        self.core_gen += 1
         try:
             return super().start_core(slot)
         except ChacoError as e:
