@@ -252,10 +252,21 @@ like the "Assembly 64" search of the Ultimate)
   Run, a disk image or tape (`.t64`, `.tap`) opens its directory to pick a PRG, a `.crt` goes in over
   the USB download port, a `.sid` plays in the SID player. Save to PC, or Save
   to SD card (into a folder you name, with the core0 menu core running).
-- The service only answers client ids it knows. ChamGUI sends the one in the
-  Client id field (saved in the settings); the default is the id the Ultimate
-  Community Edition firmware uses (`config/server.json`). Downloads are kept in
-  memory while ChamGUI runs (the last 40).
+- Sources: the Source list picks the search service, and Sources... edits the
+  list (name, base URL and client id; Add, Update, Remove, Test, Default).
+  This follows the `assembly64` list in the Ultimate Community Edition's
+  `config/server.json`, and Import UCE server.json... adds its entries (host
+  and port become the base URL; an entry whose paths are not laid out like
+  Assembly64's is skipped). Every source is spoken to with the same paths
+  below its base (`/search/aql/...`, `/search/aql/presets`,
+  `/search/entries/...`, `/search/bin/...`). The default source is Assembly64
+  (`https://hackerswithstyle.se/leet`) with the client id UCE uses, "Spiffy";
+  a client id from an older ChamGUI becomes the default source's. The
+  service only answers client ids it knows. ChamGUI sends its own
+  User-Agent, never the Ultimate firmware's, and refuses the client id
+  "Ultimate". Changing the source clears the filter lists and results (they
+  are the source's own) and reads the new source's filters.
+- Downloads are kept in memory while ChamGUI runs (the last 40).
 
 **Kawari** (the Kawari cart core, with the Chameleon in a real C64)
 - Status: the decoded debug window (CPU samples, `$01`, cartridge lines,
@@ -423,7 +434,7 @@ another folder):
 | `slot_state.json` | what each slot held when last seen, and when ChamGUI flashed it |
 | `slot_list.json` | the last slot list, shown at start-up with the time it was read or changed |
 | `history.jsonl` | one line per action |
-| `settings.json` | check boxes, folders and the Assembly64 client id |
+| `settings.json` | check boxes, folders and the Assembly64 sources (`a64_sources`, `a64_source`) |
 
 ## Code
 
@@ -441,8 +452,8 @@ another folder):
 | `hostlink.py` | heartbeat and slot-start requests between ChamGUI and the core0 menu |
 | `sid.py` | `.sid` files, the PSID player stub (a tiny 6502 assembler), loading and stopping tunes, HVSC song lengths |
 | `sidtab.py` | the SID player tab |
-| `assembly64.py` | client for the Assembly64 API (search, presets, an item's files, download) |
-| `a64tab.py` | the Assembly64 tab |
+| `assembly64.py` | client for the Assembly64 API (search, presets, an item's files, download); sources and UCE `server.json` import |
+| `a64tab.py` | the Assembly64 tab and the sources window |
 | `abouttab.py` | the About tab (versions, device, Assembly64 and update checks, diagnostics) |
 | `app.py` | the window |
 
@@ -549,6 +560,16 @@ slot 13 with its name after ChamGUI started it, Assembly64 reachable in
 about 0.9 s, the update check finding `chamgui-v1.1` on GitHub (and saying a
 1.1 build is up to date and a 1.0 build out of date), and Copy diagnostics
 filling the clipboard.
+
+Assembly64 sources (with a fresh data folder holding only an old-style client
+id, which became the default source's): Import UCE server.json with the UCE
+source's own `config/server.json` added "Assembly64 (2)"
+(`http://hackerswithstyle.se/leet`, port 80 as UCE has it); switching to it
+read its filters, a search for "snake 64" with type `t64` found Snake 64 +,
+and Run opened its `SNAKE64.T64` in the tape window and started it on the
+Kawari cart core (slot 13), its title screen running. Both sources and the
+choice were in `settings.json` afterwards. A client id "Ultimate" is
+refused.
 
 ## Planned
 
