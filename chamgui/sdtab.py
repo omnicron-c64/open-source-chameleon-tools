@@ -88,7 +88,10 @@ class SDTab:
         self.app.run(name, job, done=done, light=light)
 
     def _tab_changed(self, _ev):
-        if self.app.nb.select() == str(self.frame) and not self.entries and not self.app.dev.user_busy():
+        # list the card on opening the tab only when the core0 menu is known to run (otherwise
+        # the read would end in an error dialog); Refresh still works by hand
+        if self.app.nb.select() == str(self.frame) and not self.entries and not self.app.dev.user_busy() \
+                and getattr(self.app, '_link_core0', False):
             self.refresh()
 
     def selected(self):

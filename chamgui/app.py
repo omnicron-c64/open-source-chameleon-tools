@@ -482,7 +482,8 @@ class App:
             self.hist_tv.heading(c, text=t)
             self.hist_tv.column(c, width=w, anchor='w', stretch=(c == 'detail'))
         self.hist_tv.pack(fill='both', expand=True)
-        self.nb.bind('<<NotebookTabChanged>>', lambda e: self._fill_history())
+        # add='+': the Assembly64 and SD card tabs have their own handlers on this event
+        self.nb.bind('<<NotebookTabChanged>>', lambda e: self._fill_history(), add='+')
         self._fill_history()
 
     def _fill_history(self):

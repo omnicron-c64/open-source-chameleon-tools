@@ -58,7 +58,8 @@ class A64Tab:
         for i, key in enumerate(assembly64.PRESET_FIELDS):
             ttk.Label(pre, text=labels[key]).grid(row=0, column=2 * i, sticky='w')
             self.pv[key] = tk.StringVar(value='')
-            cb = ttk.Combobox(pre, textvariable=self.pv[key], width=widths.get(key, 8), values=('',), state='readonly')
+            cb = ttk.Combobox(pre, textvariable=self.pv[key], width=widths.get(key, 8), values=('',), state='readonly',
+                              postcommand=self._ensure_presets)
             cb.grid(row=0, column=2 * i + 1, sticky='w', padx=(2, 8))
             self.combos[key] = cb
         adv = ttk.Frame(f)
@@ -157,6 +158,11 @@ class A64Tab:
         if self.app.nb.select() == str(self.frame) and not self.cats and not self.net_busy:
             self.load_presets()
 
+    def _ensure_presets(self):
+        """A filter list opened before the filters arrived: fetch them (once at a time)."""
+        if not self.cats and not self.net_busy:
+            self.load_presets()
+
     def load_presets(self):
         cl = self.client()
 
@@ -185,7 +191,10 @@ class A64Tab:
         presets = {k: self.preset_keys.get(k, {}).get(x.get(), x.get()) for k, x in self.pv.items()}
         q = assembly64.build_query(text, presets, self.v['aql'].get())
         if not q:
-            messagebox.showinfo(APP, 'Type a name, a group, a handle or an event, or pick a filter first.')
+            if not self.cats:       # the filter lists are still empty: say so instead of a dialog
+                self.info.set('Loading the filters from Assembly64; type a name or pick a filter when the lists fill.')
+            else:
+                messagebox.showinfo(APP, 'Type a name, a group, a handle or an event, or pick a filter first.')
             return
         self._save()
         self.query, self.offset = q, 0
