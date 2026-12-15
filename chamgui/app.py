@@ -1058,13 +1058,41 @@ class App:
                  done=done, failed=lambda m: self.history('restore', False, slot=target, error=m))
 
 
-def main():
+C64_FILES = ('.prg', '.d64', '.d71', '.d81', '.g64', '.crt')
+
+
+def open_path(app, path, tries=25):
+    """Open a file named on the command line ("Open with ChamGUI"): C64 programs,
+    disk images and cartridges go to the C64 tab, .sid tunes to the SID player.
+    Waits (up to ~5 s) for the start-up status check so the job is not refused as busy."""
+    if tries and not app.dev.idle():
+        app.root.after(200, open_path, app, path, tries - 1)
+        return
+    ext = os.path.splitext(path)[1].lower()
+    app.say(f'Opening {path}')
+    if ext == '.sid':
+        app.nb.select(app.sid.frame)
+        if app.sid.load_path(path):
+            app.sid.play()
+    elif ext in C64_FILES:
+        app.nb.select(app.c64.frame)
+        app.c64.open_file(path)
+    else:
+        messagebox.showinfo(APP, f'ChamGUI cannot open {os.path.basename(path)}: use a .prg, .d64, .d71, .d81, '
+                                 '.g64, .crt or .sid file.')
+
+
+def main(argv=None):
+    args = sys.argv[1:] if argv is None else argv
+    paths = [os.path.abspath(a) for a in args if not a.startswith('-')]
     root = tkinterdnd2.TkinterDnD.Tk() if tkinterdnd2 else tk.Tk()
     try:
         ttk.Style(root).theme_use('vista' if sys.platform.startswith('win') else 'clam')
     except tk.TclError:
         pass
-    App(root)
+    app = App(root)
+    if paths:                             # one file per start; extra names are ignored
+        root.after(800, open_path, app, paths[0])
     root.mainloop()
 
 

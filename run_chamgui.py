@@ -3,6 +3,8 @@
 `--selftest [file]` imports everything the window needs, writes a short report
 (to the file, or to stdout) and exits without opening a window. The build
 scripts use it to check a binary on machines without a display.
+`run_chamgui.py FILE` opens a .prg/.d64/.d71/.d81/.g64/.crt in the C64 tab or
+plays a .sid (used by the installer's "Open with ChamGUI").
 """
 import os
 import sys
