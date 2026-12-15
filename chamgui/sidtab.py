@@ -191,11 +191,15 @@ class SidTab:
     def load_path(self, path, quiet=False):
         try:
             with open(path, 'rb') as fh:
-                self.load_data(fh.read(), os.path.basename(path))
+                data = fh.read()
+            self.load_data(data, os.path.basename(path))
         except (OSError, ValueError) as e:
             if not quiet:
                 messagebox.showerror(APP, str(e))
             return False
+        sd = getattr(self.app, 'sd', None)
+        if sd and not quiet:            # a tune opened or dropped, not each one of a playlist
+            sd.auto_save(data, os.path.basename(path), 'local', from_path=path)
         return True
 
     def load_data(self, data, label):

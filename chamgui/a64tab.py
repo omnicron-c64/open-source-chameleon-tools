@@ -327,6 +327,9 @@ class A64Tab:
                 self.cache.pop(next(iter(self.cache)))
             self.info.set(f'Downloaded {name}, {human(len(data))}.')
             self.app.history('assembly64 download', item=it.get('name'), file=name, size=len(data))
+            sd = getattr(self.app, 'sd', None)
+            if sd:
+                sd.auto_save(data, name, 'a64', subcat=self.cats.get(it.get('category'), ''))
             then(data, name)
         self.bg(f'Downloading {name}', lambda: cl.download(it['id'], it['category'], e['id']), done)
 

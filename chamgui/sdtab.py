@@ -1,10 +1,14 @@
 """The SD tab: browse and change the files on the Chameleon's SD card while the
 core0 menu core runs (chaco.Core0FS over the core's mailbox). Upload, download,
-new folder, rename and delete; drop files or folders from the desktop to upload."""
+new folder, rename and delete; drop files or folders from the desktop to upload.
+Below it: a copy of the card on the PC (mirror.py), new files saved into it, and Sync to
+SD for what is new or changed."""
 import os
+import time
 import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
+from . import mirror
 from .device import chaco
 
 APP = 'ChamGUI'
@@ -79,7 +83,219 @@ class SDTab:
             self.tv.drop_target_register(self.app.dnd.DND_FILES)
             self.tv.dnd_bind('<<Drop>>', self._drop)
         ttk.Label(f, text=hint, foreground='#666').pack(anchor='w')
+        self._build_mirror(f)
         nb.bind('<<NotebookTabChanged>>', self._tab_changed, add='+')
+
+    # ------------------------------------------------------------- PC mirror ---
+    def _build_mirror(self, f):
+        st = self.app.store.settings
+        self.mirror = self.app.mirror = mirror.Mirror(self.app.store.root)
+        self.mirror_stop = False
+        box = ttk.LabelFrame(f, text='Copy of the SD card on the PC', padding=6)
+        box.pack(fill='x', pady=(8, 0))
+        row = ttk.Frame(box)
+        row.pack(fill='x')
+        ttk.Label(row, text='Folder').pack(side='left')
+        self.m_folder = tk.StringVar(value=self.mirror.folder)
+        ttk.Entry(row, textvariable=self.m_folder, state='readonly').pack(side='left', fill='x', expand=True,
+                                                                         padx=4)
+        ttk.Button(row, text='Choose...', command=self.choose_mirror).pack(side='left')
+        ttk.Label(row, text='Card folder').pack(side='left', padx=(12, 2))
+        self.m_card = tk.StringVar(value=self.mirror.card_dir)
+        ce = ttk.Entry(row, textvariable=self.m_card, width=16)
+        ce.pack(side='left')
+        ce.bind('<Return>', lambda ev: self.set_card_dir())
+        ce.bind('<FocusOut>', lambda ev: self.set_card_dir())
+        row2 = ttk.Frame(box)
+        row2.pack(fill='x', pady=(4, 0))
+        for text, cmd in (('This folder is a copy of the card', self.mark_copy), ('Scan', self.mirror_scan),
+                          ('Sync to SD...', self.sync), ('Stop sync', self.stop_sync),
+                          ('Open folder', self.open_mirror)):
+            ttk.Button(row2, text=text, command=cmd).pack(side='left', padx=(0, 4))
+        self.m_a64 = tk.BooleanVar(value=st.get('mirror_auto_a64', False))
+        self.m_local = tk.BooleanVar(value=st.get('mirror_auto_local', False))
+        self.m_sort = tk.BooleanVar(value=st.get('mirror_sort', True))
+        row3 = ttk.Frame(box)
+        row3.pack(fill='x', pady=(4, 0))
+        for text, var in (('Save Assembly64 downloads here', self.m_a64),
+                          ('Save files I run or play here', self.m_local),
+                          ('Sort into category/type folders (Games/D64/..., Music/HVSC/...)', self.m_sort)):
+            ttk.Checkbutton(row3, text=text, variable=var, command=self._save_mirror_opts).pack(side='left',
+                                                                                               padx=(0, 12))
+        self.m_info = tk.StringVar()
+        ttk.Label(box, textvariable=self.m_info, foreground='#555', wraplength=1000,
+                  justify='left').pack(anchor='w', pady=(4, 0))
+        self._mirror_status()
+
+    def _save_mirror_opts(self):
+        st = self.app.store.settings
+        st['mirror_auto_a64'], st['mirror_auto_local'] = bool(self.m_a64.get()), bool(self.m_local.get())
+        st['mirror_sort'] = bool(self.m_sort.get())
+        self.app.store.save_settings()
+
+    def _mirror_status(self, plan=None):
+        m = self.mirror
+        if not m.folder:
+            self.m_info.set('Copy the card into a PC folder with a card reader, choose that folder, and press '
+                            '"This folder is a copy of the card". New files saved into it then go to the card '
+                            'with Sync to SD (only what is new or changed: the card takes about 13 KB/s).')
+            return
+        n, size = m.summary()
+        text = f'{n} files, {mirror_human(size)}; on the card under {m.card_dir}. '
+        text += f'Marked as a copy of the card {m.baseline}.' if m.baseline else \
+            'Not yet marked as a copy of the card: every file counts as new.'
+        if plan:
+            text += (f'  To sync: {len(plan["new"])} new, {len(plan["changed"])} changed '
+                     f'({mirror_human(plan["bytes"])}, about {fmt_secs(plan["seconds"])}); '
+                     f'{len(plan["gone"])} gone from the folder.')
+        self.m_info.set(text)
+
+    def choose_mirror(self):
+        path = filedialog.askdirectory(title='Folder with a copy of the SD card', mustexist=True)
+        if not path:
+            return
+        self.mirror.set_folder(path, self.m_card.get())
+        self.m_folder.set(self.mirror.folder)
+        self.mirror_scan()
+
+    def set_card_dir(self):
+        if self.m_card.get().strip() in ('', self.mirror.card_dir):
+            self.m_card.set(self.mirror.card_dir)
+            return
+        if self.mirror.files and not messagebox.askyesno(
+                APP, 'A new card folder starts a new list of what is on the card (the folder\'s files then '
+                     'count as new until marked as a copy). Change it?'):
+            self.m_card.set(self.mirror.card_dir)
+            return
+        self.mirror.set_folder(self.mirror.folder, self.m_card.get())
+        self.m_card.set(self.mirror.card_dir)
+        self._mirror_status()
+
+    def open_mirror(self):
+        if self.mirror.folder:
+            self.app.open_path(self.mirror.folder)
+
+    def mirror_scan(self):
+        if not self.mirror.folder:
+            messagebox.showinfo(APP, 'Choose the folder with the copy of the card first.')
+            return
+        self._mirror_status(self.mirror.plan())
+
+    def mark_copy(self):
+        m = self.mirror
+        if not m.folder:
+            messagebox.showinfo(APP, 'Choose the folder with the copy of the card first.')
+            return
+        if not messagebox.askyesno(APP, f'Is {m.folder} a current copy of the card (made with a card reader), '
+                                        f'with the card\'s {m.card_dir} in it?\n\nEvery file in it then counts '
+                                        'as already on the card; only files saved or changed afterwards go to '
+                                        'the card with Sync to SD.'):
+            return
+        m.mark_baseline()
+        self.app.history('sd mirror baseline', folder=m.folder, files=m.summary()[0])
+        self.mirror_scan()
+
+    def auto_save(self, data, name, kind, subcat=None, from_path=None):
+        """Called by the other tabs: kind 'a64' (a download) or 'local' (a file run or played)."""
+        on = self.m_a64.get() if kind == 'a64' else self.m_local.get()
+        if not on or not self.mirror.folder:
+            return
+        try:
+            rel, wrote = self.mirror.save_file(data, name, subcat, bool(self.m_sort.get()), from_path)
+        except OSError as e:
+            self.app.say(f'Could not save {name} into the SD card copy: {e}')
+            return
+        if wrote:
+            self.app.say(f'Saved {name} into the SD card copy as {rel} (Sync to SD puts it on the card).')
+            self._mirror_status()
+
+    def stop_sync(self):
+        self.mirror_stop = True
+
+    def sync(self):
+        m = self.mirror
+        if not m.folder:
+            messagebox.showinfo(APP, 'Choose the folder with the copy of the card first.')
+            return
+        plan = m.plan()
+        self._mirror_status(plan)
+        if not plan['new'] and not plan['changed'] and not plan['gone']:
+            messagebox.showinfo(APP, 'The card is up to date: nothing new or changed in the folder.')
+            return
+        SyncDialog(self, plan)
+
+    def run_sync(self, plan, delete):
+        m = self.mirror
+        uploads = [(rel, size, 'new') for rel, size in plan['new']] + \
+                  [(rel, size, 'changed') for rel, size in plan['changed']]
+        total = plan['bytes'] or 1
+        self.mirror_stop = False
+
+        def job(fs, p):
+            made, sent, done_bytes, skipped, deleted = set(), 0, 0, 0, 0
+            parts = [x for x in m.card_dir.strip('/').split('/') if x]
+            for i in range(len(parts)):
+                d = '/' + '/'.join(parts[:i + 1])
+                fs.mkdir(d, exist_ok=True)
+                made.add(d)
+            for k, (rel, size, why) in enumerate(uploads):
+                if self.mirror_stop:
+                    break
+                cp = m.card_path(rel)
+                dirs = cp.split('/')[1:-1]
+                for i in range(len(dirs)):
+                    d = '/' + '/'.join(dirs[:i + 1])
+                    if d not in made:
+                        fs.mkdir(d, exist_ok=True)
+                        made.add(d)
+                local = os.path.join(m.folder, *rel.split('/'))
+                try:
+                    st = os.stat(local)
+                    with open(local, 'rb') as fh:
+                        data = fh.read()
+                except OSError:
+                    continue                    # gone since the plan
+                if why == 'new':
+                    on = fs.stat(cp)
+                    if on and not on[1] & DIR and on[0] == len(data):
+                        m.mark_on_card(rel, st.st_size, st.st_mtime)   # already there (same size)
+                        skipped += 1
+                        done_bytes += size
+                        continue
+                label = f'{k + 1}/{len(uploads)} {rel}'
+                base = done_bytes
+                fs.write_file(cp, data, lambda d, b=base, lb=label: p(b + d, total, lb))
+                m.mark_on_card(rel, st.st_size, st.st_mtime)
+                done_bytes += size
+                sent += 1
+                if sent % 20 == 0:
+                    m.save()
+            if delete and not self.mirror_stop:
+                for rel in plan['gone']:
+                    cp = m.card_path(rel)
+                    on = fs.stat(cp)
+                    if on and not on[1] & DIR:
+                        fs.remove(cp)
+                        deleted += 1
+                    m.forget(rel)
+            m.save()
+            return sent, skipped, deleted, self.mirror_stop
+
+        def done(res):
+            sent, skipped, deleted, stopped = res
+            msg = (f'Sync to SD: {sent} file(s) uploaded' + (f', {skipped} already on the card' if skipped else '')
+                   + (f', {deleted} deleted on the card' if deleted else '') + (' (stopped)' if stopped else '')
+                   + '.')
+            self.app.say(msg)
+            self.app.history('sd sync', uploaded=sent, already=skipped, deleted=deleted, stopped=stopped,
+                             folder=m.folder, card=m.card_dir)
+            self.mirror_scan()
+
+        def failed(msg):
+            m.save()
+            self.mirror_scan()
+        self.app.run(f'Sync to SD ({len(uploads)} file(s))', lambda ch, p: job(chaco.Core0FS(ch), p),
+                     done=done, failed=failed)
 
     # ------------------------------------------------------------------ helpers ---
     def run(self, name, fn, done=None, light=False):
@@ -315,3 +531,77 @@ class SDTab:
             messagebox.showinfo(APP, f'SD card\n\n{human(free * 1024)} free of {human(total * 1024)}')
         self.run('Reading SD free space', lambda fs, p: tuple(fs.cmd(fs.DF, timeout=180)[1][:2]), done=done,
                  light=True)
+
+
+def mirror_human(n):
+    return human(n)
+
+
+def fmt_secs(s):
+    s = int(s + 0.5)
+    if s < 60:
+        return f'{s} s'
+    if s < 3600:
+        return f'{s // 60} min {s % 60} s'
+    return f'{s // 3600} h {s % 3600 // 60} min'
+
+
+class SyncDialog:
+    """The plan for Sync to SD: what will be uploaded, and (only if ticked) deleted."""
+
+    def __init__(self, tab, plan):
+        self.tab, self.plan = tab, plan
+        w = self.win = tk.Toplevel(tab.root)
+        w.title('Sync to SD')
+        w.geometry('760x460')
+        w.transient(tab.root)
+        m = tab.mirror
+        ttk.Label(w, text=f'From {m.folder} to the card\'s {m.card_dir}: {len(plan["new"])} new and '
+                          f'{len(plan["changed"])} changed file(s), {human(plan["bytes"])}, about '
+                          f'{fmt_secs(plan["seconds"])} at 13 KB/s.', wraplength=740,
+                  justify='left').pack(anchor='w', padx=8, pady=(8, 4))
+        tf = ttk.Frame(w)
+        tf.pack(fill='both', expand=True, padx=8)
+        tv = ttk.Treeview(tf, columns=('what', 'size'), selectmode='none')
+        tv.heading('#0', text='File', anchor='w')
+        tv.heading('what', text='Action', anchor='w')
+        tv.heading('size', text='Size', anchor='e')
+        tv.column('#0', width=480)
+        tv.column('what', width=150)
+        tv.column('size', width=90, anchor='e')
+        sb = ttk.Scrollbar(tf, command=tv.yview)
+        tv.configure(yscrollcommand=sb.set)
+        tv.pack(side='left', fill='both', expand=True)
+        sb.pack(side='right', fill='y')
+        rows = ([(r, 'upload (new)', human(s)) for r, s in plan['new']]
+                + [(r, 'upload (changed)', human(s)) for r, s in plan['changed']]
+                + [(r, 'gone from the PC', '') for r in plan['gone']])
+        for i, (r, what, size) in enumerate(rows[:5000]):
+            tv.insert('', 'end', iid=str(i), text=r, values=(what, size))
+        if len(rows) > 5000:
+            tv.insert('', 'end', text=f'... and {len(rows) - 5000} more', values=('', ''))
+        self.delete = tk.BooleanVar(value=False)
+        if plan['gone']:
+            ttk.Checkbutton(w, variable=self.delete,
+                            text=f'Also delete on the card the {len(plan["gone"])} file(s) that are gone from '
+                                 f'the folder').pack(anchor='w', padx=8, pady=(6, 0))
+        ttk.Label(w, text='A new file that is already on the card with the same size is not sent again. '
+                          'Nothing on the card is deleted unless the box above is ticked. Needs the core0 menu '
+                          'core running; Stop sync stops after the file being sent.',
+                  foreground='#555', wraplength=740, justify='left').pack(anchor='w', padx=8, pady=(4, 0))
+        bar = ttk.Frame(w)
+        bar.pack(fill='x', padx=8, pady=8)
+        ttk.Button(bar, text='Start', command=self.start).pack(side='left')
+        ttk.Button(bar, text='Cancel', command=w.destroy).pack(side='right')
+
+    def start(self):
+        delete = bool(self.delete.get())
+        if not self.plan['new'] and not self.plan['changed'] and not delete:
+            self.win.destroy()
+            return
+        if delete and not messagebox.askyesno(
+                APP, f'Delete {len(self.plan["gone"])} file(s) on the SD card? They are gone from the PC folder, '
+                     'so this cannot be undone.', parent=self.win):
+            return
+        self.win.destroy()
+        self.tab.run_sync(self.plan, delete)

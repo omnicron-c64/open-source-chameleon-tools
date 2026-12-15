@@ -691,6 +691,9 @@ class C64Tab:
         except OSError as e:
             messagebox.showerror(APP, str(e))
             return
+        sd = getattr(self.app, 'sd', None)
+        if sd:
+            sd.auto_save(data, os.path.basename(path), 'local', from_path=path)
         if path.lower().endswith('.crt'):
             self.insert_crt(data, os.path.basename(path))
         elif path.lower().endswith('.g64'):

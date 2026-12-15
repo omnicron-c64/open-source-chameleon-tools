@@ -95,6 +95,29 @@ program can use the Chameleon's USB connection at a time.
   (folders with everything in them, after a confirmation), shows free space.
 - New files get the PC's date and time. About 13 KB/s each way (32-byte USB
   packets). Writing flash still needs the card out.
+- Copy of the card on the PC: at 13 KB/s a whole card cannot be copied over
+  USB, so copy it with a card reader into a PC folder, choose that folder and
+  press "This folder is a copy of the card". ChamGUI keeps a manifest of the
+  folder (`sd_mirror.json` in the data folder, not in the copy): each file's
+  name, size and date, and the size and date it had when it was last known to
+  be on the card. "Card folder" says where on the card the folder's root is
+  (`/` for a whole card).
+- Optionally saves Assembly64 downloads, and programs and tunes you open or
+  drop on the C64 and SID player tabs (not each tune of a playlist), into that
+  folder; a file already inside the folder is left where it is. Sorted into
+  `<category>/<type>/` folders (`Games/D64/...`, `Music/HVSC/...`,
+  `Music/SID/...`, `Programs/PRG/...` for files from the PC) or into
+  `ChamGUI/`. A file with the same name and other content gets ` (2)` added;
+  the same content is not saved twice. Names are made safe for FAT and the
+  core (code page 437).
+- Sync to SD (core0 menu core running) first shows the plan: new and changed
+  files with their size and the time it will take. It uploads only those,
+  creating folders as needed. A new file already on the card with the same
+  size is not sent again. Files gone from the folder are deleted on the card
+  only when the box for it is ticked and the question after it is answered
+  yes. Stop sync stops after the file being sent. The card's dates cannot be
+  used to see what changed (the core writes the PC's time at the start of a
+  transfer), so the manifest is what counts.
 
 **Library** (build library and revisions)
 - Every core flashed from ChamGUI is kept, with its SHA256, the date, where it
@@ -435,6 +458,7 @@ another folder):
 | `slot_list.json` | the last slot list, shown at start-up with the time it was read or changed |
 | `history.jsonl` | one line per action |
 | `settings.json` | check boxes, folders and the Assembly64 sources (`a64_sources`, `a64_source`) |
+| `sd_mirror.json` | the copy of the SD card on the PC: folder, card folder, and per file its size, date and what is on the card |
 
 ## Code
 
@@ -448,7 +472,8 @@ another folder):
 | `tape.py` | `.t64` containers, and `.tap` decoding (KERNAL format, Turbo Tape 250, turbo loader detection) |
 | `kawaritab.py` | the Kawari tab |
 | `consoletab.py` | the Console tab |
-| `sdtab.py` | the SD card tab (core0 menu core) |
+| `sdtab.py` | the SD card tab (core0 menu core), with the PC copy panel and the Sync to SD window |
+| `mirror.py` | the copy of the SD card on the PC: manifest, sorted saving, what to sync |
 | `hostlink.py` | heartbeat and slot-start requests between ChamGUI and the core0 menu |
 | `sid.py` | `.sid` files, the PSID player stub (a tiny 6502 assembler), loading and stopping tunes, HVSC song lengths |
 | `sidtab.py` | the SID player tab |
@@ -570,6 +595,15 @@ and Run opened its `SNAKE64.T64` in the tape window and started it on the
 Kawari cart core (slot 13), its title screen running. Both sources and the
 choice were in `settings.json` afterwards. A client id "Ultimate" is
 refused.
+
+SD card copy on the PC (core0 menu core v0.3, slot 2, card folder
+`/chamgui-mirror-test`, removed afterwards): a first sync of two new files
+(read back identical); then an Assembly64 download saved by the auto-save
+into `Games/CRT/`, a changed `.prg` and a deleted `.sid`, synced through the
+Sync to SD window with deleting ticked (the question asked once): the new
+file on the card, the changed one replaced and the deleted one gone; then,
+with the manifest forgotten, a sync that found both files already on the card
+with the same size and sent nothing.
 
 ## Planned
 
