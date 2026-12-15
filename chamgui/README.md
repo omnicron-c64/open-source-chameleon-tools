@@ -86,11 +86,14 @@ cart core and the OEM core)
   for the READY prompt. Run copies one PRG only, so a program that loads more
   files from the disk (a loader, a multi-part game) needs the image mounted:
   use Mount + LOAD.
-- USB disk (cores built with the USB disk: the C64 port, the Kawari cart core
-  and the C128 cart core): Mount image puts a `.d64`, `.g64` or (C128 core)
+- USB disk (cores built with the USB disk: the C64 port from v0.4.0, the Kawari
+  cart core from v0.35 and the C128 cart core from v0.8): Mount image puts a `.d64`, `.g64` or (C128 core)
   `.d71` on drive 8 in place of the OSD image, Eject takes it out, Save image
   writes the image back to a file with everything the drive wrote to it, and
-  `LOAD"$"` lists its directory. Read-only mounts refuse writes. The disk
+  `LOAD"$"` lists its directory. Read-only mounts refuse writes. While the C64 tab is in
+  front it reads the drive state every 3 s (and the screen or CPU view when
+  their auto refresh is ticked); switch to another tab while a fast loader or a
+  copy-protected game loads, since USB reads can upset its timing. The disk
   directory window has Mount + LOAD (mount, type `LOAD"NAME",8,1`, wait for
   READY, then `RUN` a BASIC program; restarts the core first when "Reset the
   C64 before running" is ticked) and Mount only. Before an image changed by
