@@ -13,7 +13,7 @@ Optional: `python -m pip install tkinterdnd2` turns on dropping an `.rbf`
 file onto a slot. Without it, use the buttons.
 
 **Ready-made programs** are on the [releases page](https://github.com/omnicron-c64/open-source-chameleon-tools/releases):
-`ChamGUI.exe` (Windows), `ChamGUI-macos-x86_64.zip` / `ChamGUI-macos-arm64.zip`
+`ChamGUI.exe` (Windows, one file) or `ChamGUI-<version>-setup.exe` (Windows installer), `ChamGUI-macos-x86_64.zip` / `ChamGUI-macos-arm64.zip`
 (Intel / Apple Silicon Macs; unsigned, so the first time right-click the app
 and choose Open) and `ChamGUI-source.zip` (for Linux: unzip it and run
 `sh chamgui/build_linux.sh`). To build them yourself:
@@ -32,16 +32,16 @@ keep PyInstaller and hidapi in a private `.venv-chamgui`. `run_chamgui.py
 
 **Windows installer.** When [Inno Setup 6](https://jrsoftware.org/isinfo.php)
 is installed (`winget install JRSoftware.InnoSetup`), `build_windows.ps1` also
-builds `dist\ChamGUI-1.1-setup.exe` from `chamgui\installer\ChamGUI.iss`
-(set `CHAMGUI_VERSION` for another version number; by hand:
-`ISCC.exe /DAppVersion=1.1 chamgui\installer\ChamGUI.iss` after the exe is
-built). The setup installs for the current user without administrator rights
+builds `dist\ChamGUI-<version>-setup.exe` from `chamgui\installer\ChamGUI.iss`,
+with the version from `chamgui/__init__.py` (set `CHAMGUI_VERSION` to override
+it; by hand: `ISCC.exe /DAppVersion=1.2 chamgui\installer\ChamGUI.iss` after the
+exe is built). The setup installs for the current user without administrator rights
 (into `%LOCALAPPDATA%\Programs\ChamGUI`; its first page also offers an install
 for all users), adds a Start menu entry, an optional desktop icon and an
 uninstaller (Settings > Apps, or the Start menu entry's Uninstall). The
 unticked option *Open with ChamGUI for C64 files* adds a right-click
 **Open with ChamGUI** entry and an "Open with" choice for `.prg`, `.d64`,
-`.d71`, `.d81`, `.crt` and `.sid` files; it never changes what a file opens
+`.d71`, `.d81`, `.t64`, `.tap`, `.crt` and `.sid` files; it never changes what a file opens
 with on double-click (`.crt` is also the Windows certificate type, so the
 entry shows on certificates too). Uninstalling removes the program, the
 shortcuts and those entries, and keeps the data folder (`ChamFiles\chamgui`).
@@ -49,8 +49,9 @@ The installer and the exe are not code-signed, so Windows SmartScreen warns
 the first time: choose *More info*, then *Run anyway*.
 
 ChamGUI also takes a file on the command line, `ChamGUI.exe game.prg` (or
-`python -m chamgui game.prg`): `.prg`, `.d64`, `.d71`, `.d81`, `.g64` and
-`.crt` files open in the C64 tab as with *Run PRG or disk image...*, and a
+`python -m chamgui game.prg`): `.prg`, `.d64`, `.d71`, `.d81`, `.g64`, `.t64`,
+`.tap` and `.crt` files open in the C64 tab as with *Run PRG, disk or tape
+image...*, and a
 `.sid` file is loaded and played in the SID player. Each file starts its own
 ChamGUI window, and only one window can use the USB connection, so close the
 running one first.

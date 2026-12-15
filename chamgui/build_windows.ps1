@@ -21,13 +21,14 @@ Write-Host "Built: $((Resolve-Path .\dist\ChamGUI.exe).Path)"
 
 # Optional: the installer (dist\ChamGUI-<version>-setup.exe), when Inno Setup 6 is
 # installed (winget install JRSoftware.InnoSetup, or https://jrsoftware.org/isinfo.php).
-# Set CHAMGUI_VERSION to name the version (default 1.1).
+# The version comes from chamgui/__init__.py (set CHAMGUI_VERSION to override it).
 $iscc = @((Get-Command ISCC.exe -ErrorAction SilentlyContinue).Source,
           "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe",
           "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
           "$env:ProgramFiles\Inno Setup 6\ISCC.exe") | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
 if ($iscc) {
-    $ver = if ($env:CHAMGUI_VERSION) { $env:CHAMGUI_VERSION } else { '1.1' }
+    $ver = if ($env:CHAMGUI_VERSION) { $env:CHAMGUI_VERSION } else {
+        (Select-String -Path chamgui\__init__.py -Pattern "__version__ = '(.+)'").Matches[0].Groups[1].Value }
     Invoke-Checked $iscc /Q "/DAppVersion=$ver" chamgui\installer\ChamGUI.iss
     Write-Host "Installer: $((Resolve-Path .\dist\ChamGUI-$ver-setup.exe).Path)"
 } else {

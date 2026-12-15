@@ -1,7 +1,7 @@
 ; Inno Setup 6 script for the ChamGUI Windows installer.
 ; Packages dist\ChamGUI.exe (build it first with chamgui\build_windows.ps1, which
 ; also runs this script when Inno Setup is installed). By hand:
-;   ISCC.exe /DAppVersion=1.1 chamgui\installer\ChamGUI.iss
+;   ISCC.exe /DAppVersion=1.2 chamgui\installer\ChamGUI.iss
 ; Output: dist\ChamGUI-<version>-setup.exe
 ;
 ; Installs per user by default (no administrator rights, into
@@ -14,7 +14,7 @@
 ; is not touched by the uninstaller.
 
 #ifndef AppVersion
-  #define AppVersion "1.1"
+  #define AppVersion "1.2"
 #endif
 #define AppName "ChamGUI"
 #define AppExe "ChamGUI.exe"
@@ -47,7 +47,7 @@ ArchitecturesInstallIn64BitMode=x64compatible
 
 [Tasks]
 Name: desktopicon; Description: "Create a &desktop icon"; GroupDescription: "Additional icons:"; Flags: unchecked
-Name: assoc; Description: "Add ""Open with ChamGUI"" for C64 files (.prg .d64 .d71 .d81 .crt .sid)"; GroupDescription: "File types:"; Flags: unchecked
+Name: assoc; Description: "Add ""Open with ChamGUI"" for C64 files (.prg .d64 .d71 .d81 .t64 .tap .crt .sid)"; GroupDescription: "File types:"; Flags: unchecked
 
 [Files]
 Source: "dist\{#AppExe}"; DestDir: "{app}"; Flags: ignoreversion
@@ -78,6 +78,8 @@ Root: HKA; Subkey: "Software\Classes\{#AppName}.File\shell\open\command"; ValueT
 #emit Assoc(".d64")
 #emit Assoc(".d71")
 #emit Assoc(".d81")
+#emit Assoc(".t64")
+#emit Assoc(".tap")
 #emit Assoc(".crt")
 #emit Assoc(".sid")
 
