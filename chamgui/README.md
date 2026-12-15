@@ -295,6 +295,19 @@ like the "Assembly 64" search of the Ultimate)
 - Every start, flash, erase, backup, restore and import, with time, result
   and details.
 
+**About**
+- ChamGUI, chaco (a short SHA256 of `chaco.py`), Python, Tk and hidapi
+  versions, and the operating system.
+- The Chameleon: USB firmware, SD card in or out, the running slot and core
+  (when ChamGUI started it; "core0 menu" when the core0 check found it) and
+  the status bytes.
+- Whether Assembly64 answers, with the response time, the server and the
+  client id; an update check against the ChamGUI releases on GitHub
+  (`chamgui-v*` tags); the data folder and its size.
+- Copy diagnostics puts all of it on the clipboard as text, for a bug report.
+- The Chameleon is read once when the tab is opened and on Refresh (no C64
+  RAM read); the network checks and the folder size run in a thread.
+
 ## Reading flash stops the core
 
 The Chameleon's USB chip can only read flash with the FPGA held in reset, so
@@ -430,6 +443,7 @@ another folder):
 | `sidtab.py` | the SID player tab |
 | `assembly64.py` | client for the Assembly64 API (search, presets, an item's files, download) |
 | `a64tab.py` | the Assembly64 tab |
+| `abouttab.py` | the About tab (versions, device, Assembly64 and update checks, diagnostics) |
 | `app.py` | the window |
 
 ## Tested
@@ -528,6 +542,13 @@ tapes. A KERNAL tape written by `tape.kernal_tap` reads back the same. On the
 Kawari cart core (slot 13): a BASIC program from a two-file `.t64`, one from a
 KERNAL `.tap` and one from a Turbo Tape 250 `.tap` (Risiko!) each read back
 identical from C64 RAM and run.
+
+About tab (from source, Kawari cart core running): all fields filled in, the
+USB firmware (10h) and SD card read once on opening, the running core shown as
+slot 13 with its name after ChamGUI started it, Assembly64 reachable in
+about 0.9 s, the update check finding `chamgui-v1.1` on GitHub (and saying a
+1.1 build is up to date and a 1.0 build out of date), and Copy diagnostics
+filling the clipboard.
 
 ## Planned
 

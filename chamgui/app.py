@@ -12,7 +12,7 @@ import time
 import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
-from . import a64tab, c64tab, consoletab, device, hostlink, kawaritab, library, sdtab, sidtab
+from . import a64tab, abouttab, c64tab, consoletab, device, hostlink, kawaritab, library, sdtab, sidtab
 from .device import SLOT_SIZE, FLASH_SIZE, CONFIG_OFFSET, ChacoError, chaco
 from .store import Store, sha256
 
@@ -101,6 +101,7 @@ class App:
         self._build_backups()
         self._build_device()
         self._build_history()
+        self.about = abouttab.AboutTab(self, self.nb)
 
     def _buttons(self, parent, spec):
         bar = ttk.Frame(parent)
