@@ -115,6 +115,18 @@ cart core and the OEM core)
   for the READY prompt. Run copies one PRG only, so a program that loads more
   files from the disk (a loader, a multi-part game) needs the image mounted:
   use Mount + LOAD.
+- Tapes: a `.t64` lists the files it holds; a `.tap` (a recording of the tape
+  signal) is decoded into its files when they are in the KERNAL's own tape
+  format or in Turbo Tape 250 / Turbo Tape 64 Fast (as TAPClean decodes them:
+  pilot `$02`, sync `$09`-`$01`, MSb first, an XOR check byte per file). Pick a
+  PRG to Run it or save it as a `.prg`, as with a disk image. A file is only
+  offered when its checksum matches (the KERNAL keeps two copies of each block;
+  the good one is used). Most commercial tapes load a short KERNAL file that
+  reads the rest with its own turbo loader: when more than a little of a `.tap`
+  is in no known format, ChamGUI says the tape uses a turbo loader and cannot
+  be converted, and lists the standard files it did find, rather than guess.
+  The cores have no tape drive over USB, so a program that loads more files
+  from the tape will not find them.
 - USB disk (cores built with the USB disk: the C64 port from v0.4.0, the Kawari
   cart core from v0.35 and the C128 cart core from v0.8): Mount image puts a `.d64`, `.g64` or (C128 core)
   `.d71` on drive 8 in place of the OSD image, Eject takes it out, Save image
@@ -237,7 +249,7 @@ like the "Assembly 64" search of the Ultimate)
   results with group, year, rating, category and date updated. Select a result
   to list its files.
 - Double-click a file (Run on the C64): a `.prg` runs as with the C64 tab's
-  Run, a disk image opens its directory to pick a PRG, a `.crt` goes in over
+  Run, a disk image or tape (`.t64`, `.tap`) opens its directory to pick a PRG, a `.crt` goes in over
   the USB download port, a `.sid` plays in the SID player. Save to PC, or Save
   to SD card (into a folder you name, with the core0 menu core running).
 - The service only answers client ids it knows. ChamGUI sends the one in the
@@ -408,7 +420,8 @@ another folder):
 | `store.py` | backups, index, history and settings |
 | `library.py` | build library, fingerprints, slot state |
 | `c64.py` | disk images, PRG loading and start, ROM view, CPU samples, 6502 disassembler |
-| `c64tab.py` | the C64 tab (with the profiler and the USB disk), and the disk directory window |
+| `c64tab.py` | the C64 tab (with the profiler and the USB disk), and the disk and tape directory window |
+| `tape.py` | `.t64` containers, and `.tap` decoding (KERNAL format, Turbo Tape 250, turbo loader detection) |
 | `kawaritab.py` | the Kawari tab |
 | `consoletab.py` | the Console tab |
 | `sdtab.py` | the SD card tab (core0 menu core) |
@@ -505,6 +518,16 @@ request bytes written by a test script, since the menu does not send them yet):
 the heartbeat counts and the host flag is set; a request for slot 0 is
 refused, one with the option off is answered "off", and one for slot 7 starts
 the C64 port core, which comes up at READY. Not yet tested: the menu side.
+
+Tapes: 1,992 `.t64` files from a GameBase collection (every tenth) all read,
+with 1 to 11 files each. Of 136 `.tap` files from the same collection, 66 are
+all KERNAL format and decode (with sequential files, end-of-tape markers in the
+middle of a tape and files with no name), 3 decode as KERNAL loader plus Turbo
+Tape 250 files with matching checksums, and the other 67 are refused as turbo
+tapes. A KERNAL tape written by `tape.kernal_tap` reads back the same. On the
+Kawari cart core (slot 13): a BASIC program from a two-file `.t64`, one from a
+KERNAL `.tap` and one from a Turbo Tape 250 `.tap` (Risiko!) each read back
+identical from C64 RAM and run.
 
 ## Planned
 

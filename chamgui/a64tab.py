@@ -8,7 +8,7 @@ import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
-from . import assembly64, c64, c64tab
+from . import assembly64, c64tab
 from .device import chaco
 
 APP = 'ChamGUI'
@@ -109,8 +109,9 @@ class A64Tab:
         self.ftv.bind('<Return>', lambda ev: self.run_file())
         self.info = tk.StringVar(value='Search the Assembly64 database (CSDb, Gamebase64, HVSC and more).')
         ttk.Label(f, textvariable=self.info, foreground='#444').pack(anchor='w', pady=(4, 0))
-        ttk.Label(f, text='Double-click a file to run it: a .prg or a program on a disk image runs like the C64 '
-                         'tab\'s Run, a .crt goes in over the USB download port, a .sid plays in the SID player. '
+        ttk.Label(f, text='Double-click a file to run it: a .prg or a program on a disk image or tape (.t64, '
+                         '.tap) runs like the C64 tab\'s Run, a .crt goes in over the USB download port, a .sid '
+                         'plays in the SID player. '
                          'Data from hackerswithstyle.se; ChamGUI sends the client id above.',
                   foreground='#666', wraplength=1000, justify='left').pack(anchor='w')
         nb.bind('<<NotebookTabChanged>>', self._tab_changed, add='+')
@@ -293,18 +294,13 @@ class A64Tab:
                 tab.insert_crt(data, name)
             elif low.endswith('.g64'):
                 tab.mount_data(data, name)
-            elif low.endswith(c64tab.DISK_EXT):
-                try:
-                    disk = c64.DiskImage(data, name)
-                except ValueError as ex:
-                    messagebox.showerror(APP, str(ex))
-                    return
-                c64tab.DiskPicker(tab, disk, name)
+            elif low.endswith(c64tab.DISK_EXT + c64tab.TAPE_EXT):
+                c64tab.open_image(tab, data, name)
             elif low.endswith('.prg'):
                 tab.run_prg(data, name)
             else:
-                messagebox.showinfo(APP, f'{name}: ChamGUI runs .prg, .d64, .d71, .d81, .g64, .crt and .sid files. '
-                                         'Save it instead.')
+                messagebox.showinfo(APP, f'{name}: ChamGUI runs .prg, .d64, .d71, .d81, .g64, .t64, .tap, .crt and '
+                                         '.sid files. Save it instead.')
         self._with_file(go)
 
     def play_sid(self):

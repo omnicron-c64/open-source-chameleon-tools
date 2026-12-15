@@ -1058,7 +1058,7 @@ class App:
                  done=done, failed=lambda m: self.history('restore', False, slot=target, error=m))
 
 
-C64_FILES = ('.prg', '.d64', '.d71', '.d81', '.g64', '.crt')
+C64_FILES = ('.prg', '.d64', '.d71', '.d81', '.g64', '.t64', '.tap', '.crt')
 
 
 def open_path(app, path, tries=25):
@@ -1079,7 +1079,7 @@ def open_path(app, path, tries=25):
         app.c64.open_file(path)
     else:
         messagebox.showinfo(APP, f'ChamGUI cannot open {os.path.basename(path)}: use a .prg, .d64, .d71, .d81, '
-                                 '.g64, .crt or .sid file.')
+                                 '.g64, .t64, .tap, .crt or .sid file.')
 
 
 def main(argv=None):

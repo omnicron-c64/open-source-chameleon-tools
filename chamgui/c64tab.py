@@ -1,17 +1,20 @@
-"""The C64 tab: run PRGs (also from .d64/.d71/.d81), screen viewer, memory
+"""The C64 tab: run PRGs (also from .d64/.d71/.d81 disks and .t64/.tap tapes), screen viewer, memory
 viewer and editor, disassembler, CPU samples."""
 import collections
 import os
+import threading
+from struct import error as struct_error
 import time
 import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
-from . import c64
+from . import c64, tape
 from .device import ChacoError, chaco
 
 APP = 'ChamGUI'
 DISK_EXT = ('.d64', '.d71', '.d81')
 MOUNT_EXT = ('.d64', '.d71', '.g64')        # images the USB disk can serve
+TAPE_EXT = ('.t64', '.tap')
 C64_BG, C64_FG = '#4040e0', '#a0a0ff'
 
 
@@ -33,7 +36,7 @@ class C64Tab:
 
         bar = ttk.Frame(f)
         bar.pack(fill='x', pady=(0, 6))
-        ttk.Button(bar, text='Run PRG or disk image...', command=self.open_file).pack(side='left', padx=(0, 4))
+        ttk.Button(bar, text='Run PRG, disk or tape image...', command=self.open_file).pack(side='left', padx=(0, 4))
         ttk.Button(bar, text='Insert cartridge...', command=self.open_crt).pack(side='left', padx=(0, 4))
         ttk.Button(bar, text='Remove cartridge', command=self.detach_crt).pack(side='left', padx=(0, 4))
         ttk.Button(bar, text='Reset C64', command=self.reset_c64).pack(side='left', padx=(0, 4))
@@ -58,7 +61,7 @@ class C64Tab:
         hint = ('Running a program writes it into C64 RAM, sets the BASIC pointers and types RUN '
                 '(or SYS) into the keyboard buffer, like LOAD"*",8,1 followed by RUN.')
         if app.dnd:
-            hint += ' Drop a .prg, .d64, .d71, .d81 or .crt file here to run it.'
+            hint += ' Drop a .prg, .d64, .d71, .d81, .t64, .tap or .crt file here to run it.'
             f.drop_target_register(app.dnd.DND_FILES)
             f.dnd_bind('<<Drop>>', lambda ev: self.open_file(self.root.tk.splitlist(ev.data)[0]))
         ttk.Label(f, text=hint, foreground='#555', wraplength=1000, justify='left').pack(anchor='w', pady=(4, 0))
@@ -678,8 +681,8 @@ class C64Tab:
     def open_file(self, path=None):
         if not path:
             path = filedialog.askopenfilename(
-                title='Run a C64 program', filetypes=[('C64 programs, disks, cartridges',
-                                                       '*.prg *.d64 *.d71 *.d81 *.g64 *.crt'),
+                title='Run a C64 program', filetypes=[('C64 programs, disks, tapes, cartridges',
+                                                       '*.prg *.d64 *.d71 *.d81 *.g64 *.t64 *.tap *.crt'),
                                                       ('All files', '*.*')])
         if not path:
             return
@@ -692,13 +695,8 @@ class C64Tab:
             self.insert_crt(data, os.path.basename(path))
         elif path.lower().endswith('.g64'):
             self.mount_data(data, os.path.basename(path), path)
-        elif path.lower().endswith(DISK_EXT):
-            try:
-                disk = c64.DiskImage(data, os.path.basename(path))
-            except ValueError as e:
-                messagebox.showerror(APP, str(e))
-                return
-            DiskPicker(self, disk, os.path.basename(path), path)
+        elif path.lower().endswith(DISK_EXT + TAPE_EXT):
+            open_image(self, data, os.path.basename(path), path)
         else:
             self.run_prg(data, os.path.basename(path))
 
@@ -1158,8 +1156,51 @@ def region(a):
     return 'RAM'
 
 
+def open_image(tab, data, name, path=None, then=None):
+    """Show the directory of a disk image (.d64/.d71/.d81) or tape (.t64/.tap) to pick a PRG.
+    A .tap is decoded in a thread (a long recording takes several seconds); then(picker)
+    is called with the window, or None."""
+    def show(img, err):
+        picker = None
+        if isinstance(err, tape.TurboTape):
+            messagebox.showwarning(APP, str(err))
+        elif isinstance(err, (ValueError, IndexError, struct_error)):
+            messagebox.showerror(APP, f'{name}: {err}')
+        elif err:
+            raise err
+        else:
+            picker = DiskPicker(tab, img, name, path)
+        if then:
+            then(picker)
+
+    if not name.lower().endswith('.tap'):
+        try:
+            img = tape.open_tape(data, name) if name.lower().endswith(TAPE_EXT) else c64.DiskImage(data, name)
+        except Exception as e:      # noqa: BLE001 - show() sorts it out
+            return show(None, e)
+        return show(img, None)
+    res = {}
+
+    def work():
+        try:
+            res['img'] = tape.open_tape(data, name)
+        except Exception as e:      # noqa: BLE001
+            res['err'] = e
+    th = threading.Thread(target=work, daemon=True)
+    th.start()
+    if getattr(tab, 'app', None):
+        tab.app.say(f'Reading the tape {name}...')
+
+    def poll():
+        if th.is_alive():
+            tab.root.after(100, poll)
+        else:
+            show(res.get('img'), res.get('err'))
+    tab.root.after(100, poll)
+
+
 class DiskPicker:
-    """Directory of a disk image; double-click (or Run) a PRG to run it."""
+    """Directory of a disk image or tape; double-click (or Run) a PRG to run it."""
 
     def __init__(self, tab, disk, label, path=None):
         self.tab, self.disk, self.label, self.path = tab, disk, label, path
@@ -1168,7 +1209,8 @@ class DiskPicker:
         w.title(f'{label} - {disk.kind.upper()}')
         w.geometry('520x420')
         w.transient(tab.root)
-        ttk.Label(w, text=f'"{name}" {did}    ({disk.kind.upper()}, {disk.tracks} tracks)',
+        what = disk.summary() if hasattr(disk, 'summary') else f'{disk.kind.upper()}, {disk.tracks} tracks'
+        ttk.Label(w, text=f'"{name}" {did}    ({what})',
                   font=('Consolas', 11, 'bold')).pack(anchor='w', padx=8, pady=(8, 4))
         self.tv = ttk.Treeview(w, columns=('blocks', 'name', 'type'), show='headings', selectmode='browse')
         for c, t, wd in (('blocks', 'Blocks', 60), ('name', 'Name', 260), ('type', 'Type', 80)):
@@ -1178,28 +1220,34 @@ class DiskPicker:
         self.entries = disk.directory()
         first_prg = None
         for i, e in enumerate(self.entries):
-            typ = e['type'] + ('' if e['closed'] else '*') + ('<' if e['locked'] else '')
+            typ = (e['type'] + ('' if e['closed'] else '*') + ('<' if e['locked'] else '')
+                   + ('!' if e.get('error') else ''))
             self.tv.insert('', 'end', iid=str(i), values=(e['blocks'], f'"{e["name"]}"', typ))
             if first_prg is None and e['type'] == 'PRG':
                 first_prg = str(i)
         if first_prg:
             self.tv.selection_set(first_prg)
         if not self.entries:
-            ttk.Label(w, text='No CBM directory entries (a CP/M disk, or an empty one).',
+            ttk.Label(w, text='No files.' if disk.kind in ('t64', 'tap') else
+                      'No CBM directory entries (a CP/M disk, or an empty one).',
                       foreground='#a00').pack(anchor='w', padx=8)
         self.tv.bind('<Double-1>', lambda ev: self.go())
         bar = ttk.Frame(w)
         bar.pack(fill='x', padx=8, pady=8)
         ttk.Button(bar, text='Run', command=self.go).pack(side='left')
-        mountable = disk.kind != 'd81'
+        mountable = getattr(disk, 'mountable', disk.kind != 'd81')
         ttk.Button(bar, text='Mount + LOAD', command=self.mount_load,
                    state='normal' if mountable else 'disabled').pack(side='left', padx=(6, 0))
         ttk.Button(bar, text='Mount only', command=self.mount_only,
                    state='normal' if mountable else 'disabled').pack(side='left', padx=(6, 0))
         ttk.Button(bar, text='Save PRG as...', command=self.save).pack(side='left', padx=6)
         ttk.Button(bar, text='Close', command=w.destroy).pack(side='right')
-        ttk.Label(w, text='Run copies the PRG straight into memory (fast, one file only). Mount + LOAD puts '
-                          'the image on drive 8 and types LOAD, so loaders that read more files work.',
+        hint = ('Run copies the PRG straight into memory (fast, one file only). Mount + LOAD puts '
+                'the image on drive 8 and types LOAD, so loaders that read more files work.')
+        if disk.kind in ('t64', 'tap'):
+            hint = ('Run copies the PRG straight into memory (fast, one file only). A program that loads '
+                    'more files from the tape will not find them: the cores have no tape drive over USB.')
+        ttk.Label(w, text=hint,
                   foreground='#555', wraplength=500, justify='left').pack(anchor='w', padx=8, pady=(0, 8))
 
     def _selected(self):
